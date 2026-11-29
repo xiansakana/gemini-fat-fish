@@ -29,6 +29,7 @@ ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "static"
 ENV_FILE = ROOT / ".env"
 MEMORY_FILE = ROOT / "memory.json"
+MEMORY_VIEW_FILE = ROOT / "memory_view.md"
 SESSIONS_DIR = ROOT / "sessions"
 PERSONA_FILE = ROOT / "persona.txt"
 LORE_FILE = ROOT / "lore" / "fragments.md"
@@ -929,6 +930,59 @@ def lore_hint() -> str:
     if rules:
         text += "\n（" + rules.replace("\n", " ") + "）"
     return text
+
+
+def export_memory_view(mem: dict) -> bool:
+    """把记忆导出成人类可读可编辑的 Markdown。"""
+    facts = mem.get("facts", [])
+    evolve = mem.get("evolve", {}) or {}
+    diary = evolve.get("diary", []) or []
+    traits = (evolve.get("traits") or {})
+    lines = [
+        "# Gemini 娘 · 记忆（可编辑）",
+        "",
+        "这个文件是她记忆的人类可读视图。改完保存，在网页上点「从文件读回」即可生效。",
+        "只有下面两个「可编辑」区块会被读回，其它内容只是给你看的。",
+        "",
+        "## 事实（可编辑）",
+        "",
+    ]
+    lines += [f"- {item}" for item in facts] or ["- （暂无）"]
+    lines += ["", "## 日记（可编辑，仅展示最近几条）", ""]
+    lines += [f"- {item}" for item in diary] or ["- （暂无）"]
+    lines += ["", "## 性格（只读）", ""]
+    lines += [f"- {name}：{value}/10" for name, value in traits.items()] or ["- （暂无）"]
+    try:
+        MEMORY_VIEW_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return True
+    except OSError:
+        return False
+
+
+def import_memory_view() -> tuple[list[str], list[str]]:
+    """从 Markdown 的可编辑区读回 facts 与 diary；没写没法读时返回空。"""
+    try:
+        text = MEMORY_VIEW_FILE.read_text(encoding="utf-8")
+    except OSError:
+        return [], []
+    facts: list[str] = []
+    diary: list[str] = []
+    section = ""
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith("## "):
+            section = line[3:].strip()
+            continue
+        if not line.startswith("- "):
+            continue
+        value = line[2:].strip()
+        if not value or value == "（暂无）":
+            continue
+        if section.startswith("事实"):
+            facts.append(value)
+        elif section.startswith("日记"):
+            diary.append(value)
+    return facts, diary
 
 
 def load_behavior_rules() -> list[str]:
@@ -2433,6 +2487,12 @@ class Handler(BaseHTTPRequestHandler):
             fragments, rules = load_lore()
             self._json({"ok": True, "fragments": fragments, "rules": rules})
             return
+        if path == "/api/memory/export":
+            with LOCK:
+                mem = load_memory()
+            ok = export_memory_view(mem)
+            self._json({"ok": ok, "path": str(MEMORY_VIEW_FILE)})
+            return
         if path == "/api/state":
             with LOCK:
                 mem = load_memory()
@@ -2476,6 +2536,17 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
         body = self._read_json()
+        if path == "/api/memory/import":
+            facts, diary = import_memory_view()
+            with LOCK:
+                mem = load_memory()
+                if facts:
+                    mem["facts"] = facts[:200]
+                if diary:
+                    mem.setdefault("evolve", {})["diary"] = diary[:60]
+                save_memory(mem)
+            self._json({"ok": True, "facts": len(facts), "diary": len(diary)})
+            return
         if path == "/api/pending/confirm":
             delivery_id = str(body.get("id") or "").strip()
             # pending 存在产生它的那个群 session 里，遍历找一下

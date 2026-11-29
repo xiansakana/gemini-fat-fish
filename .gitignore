@@ -2,6 +2,7 @@
 .env.bak
 .env.tmp
 memory.json
+memory_view.md
 sessions/
 logs/
 data/
