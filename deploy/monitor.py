@@ -142,17 +142,18 @@ def memory_info() -> dict:
             bits = raw.split()
             if bits and bits[0].isdigit():
                 vals[key] = int(bits[0])
-    total = vals.get("MemTotal", 0)
-    available = vals.get("MemAvailable", vals.get("MemFree", 0))
+    # /proc/meminfo 的单位是 kB，统一转成字节，跟磁盘/网络指标保持一致
+    total = vals.get("MemTotal", 0) * 1024
+    available = vals.get("MemAvailable", vals.get("MemFree", 0)) * 1024
     used = max(0, total - available)
-    swap_total = vals.get("SwapTotal", 0)
-    swap_used = swap_total - vals.get("SwapFree", 0)
+    swap_total = vals.get("SwapTotal", 0) * 1024
+    swap_used = (vals.get("SwapTotal", 0) - vals.get("SwapFree", 0)) * 1024
     return {
         "total": total,
         "used": used,
         "available": available,
-        "cached": vals.get("Cached", 0),
-        "buffers": vals.get("Buffers", 0),
+        "cached": vals.get("Cached", 0) * 1024,
+        "buffers": vals.get("Buffers", 0) * 1024,
         "percent": pct(used, total),
         "swap_total": swap_total,
         "swap_used": swap_used,
