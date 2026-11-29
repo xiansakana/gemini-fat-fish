@@ -43,7 +43,7 @@ TOOL_ROOT.mkdir(exist_ok=True)
 TOOL_DECLARATIONS = [
     {
         "name": "list_files",
-        "description": "列出房间目录里的文件和文件夹。path 为空表示根目录。",
+        "description": "列出房间目录里的文件和文件夹。对方问「有哪些文件」「列一下」「看看你房间里有什么」时必须用这个工具，不要凭印象回答。path 为空表示根目录。",
         "parameters": {
             "type": "OBJECT",
             "properties": {"path": {"type": "STRING", "description": "相对路径"}},
@@ -51,7 +51,7 @@ TOOL_DECLARATIONS = [
     },
     {
         "name": "read_file",
-        "description": "读取房间目录里的文本文件。",
+        "description": "读取房间目录里的文本文件。对方要你读某个文件、念出内容、把内容发给他时必须用这个，不要用 browse 或 web_search 代替，也不要凭印象编。",
         "parameters": {
             "type": "OBJECT",
             "properties": {"path": {"type": "STRING", "description": "相对路径"}},
