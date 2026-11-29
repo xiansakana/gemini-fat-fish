@@ -170,6 +170,8 @@ GROUP_TOOL_NAMES = {
 
 # 查询类工具一轮各只许调一次，防止绕圈
 ONCE_TOOLS = {"web_search", "finquote", "finnews"}
+# 需要确认后才交付的工具（列文件/读文件），避免把内容一股脑甩给对方
+DELIVERY_TOOLS = {"list_files", "read_file"}
 
 DEFAULTS = {
     "GEMINI_API_KEY": "",
@@ -190,6 +192,8 @@ DEFAULTS = {
     "PROACTIVE_MINUTES": "45",
     # 仪式感：早安/晚安/周末回顾，她可以选择沉默
     "RITUALS_ENABLED": "1",
+    # 群里读文件/列目录先给候选、确认后再交付
+    "DELIVERY_CONFIRM": "1",
     # 被 @ / 叫名字 / 被回复时的最短间隔，比普通插话短得多
     "QQ_DIRECT_COOLDOWN": "5",
     # 群内 /quiet /chatty /normal 与 /人设 的管理员 QQ
@@ -1633,6 +1637,28 @@ def call_gemini(
                 except Exception as exc:  # noqa: BLE001
                     result = "工具出错：" + type(exc).__name__ + " " + str(exc)[:200]
             events.append({"name": name, "args": args, "result": result[:400]})
+            # Confirmation-First：群里读文件/列目录先不把内容交出去，等对方确认
+            if (
+                channel == "group"
+                and name in DELIVERY_TOOLS
+                and str(CFG.get("DELIVERY_CONFIRM", "1")).lower() not in ("0", "false", "no", "off")
+            ):
+                delivery_id = int(time.time() * 1000)
+                pending = mem.setdefault("pending_delivery", {})
+                pending[str(delivery_id)] = {
+                    "tool": name,
+                    "args": args,
+                    "result": result[:4000],
+                    "ts": time.time(),
+                }
+                # 只留最近 5 个待确认
+                for old in sorted(pending, key=lambda k: float(pending[k].get("ts") or 0))[:-5]:
+                    pending.pop(old, None)
+                result = (
+                    f"【待确认交付 id={delivery_id}】内容已经拿到了，但不要现在就发出去。"
+                    "先用一两句话告诉对方你找到什么（可以给候选），等他确认要哪个再给。"
+                    "如果只有一个结果，就问一句「要这个吗」。"
+                )
             # 借鉴 AstrBot：工具结果先裁剪再进上下文，防止长结果稀释模型注意力
             trimmed = result if len(result) <= 1200 else result[:1200] + "……（结果太长已截断，用已有信息回答即可）"
             function_parts.append(
@@ -2392,6 +2418,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/rules":
             self._json({"ok": True, "rules": load_behavior_rules()})
             return
+        if path == "/api/pending":
+            with LOCK:
+                mem = load_memory()
+            pending = mem.get("pending_delivery") or {}
+            self._json({"ok": True, "pending": pending})
+            return
         if path == "/api/lore":
             fragments, rules = load_lore()
             self._json({"ok": True, "fragments": fragments, "rules": rules})
@@ -2439,6 +2471,15 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
         body = self._read_json()
+        if path == "/api/pending/confirm":
+            delivery_id = str(body.get("id") or "").strip()
+            with LOCK:
+                mem = load_memory()
+                pending = mem.get("pending_delivery") or {}
+                item = pending.pop(delivery_id, None)
+                save_memory(mem, session)
+            self._json({"ok": bool(item), "delivery": item})
+            return
         if path == "/api/rules/add":
             rule = str(body.get("rule") or "").strip()
             added = append_behavior_rule(rule)
