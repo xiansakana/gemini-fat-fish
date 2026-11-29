@@ -7,6 +7,28 @@
 
 ---
 
+## 2026-11-29 · 代码审查修掉的一批缺陷（锁 / 沙箱 / SSRF / 并发 / JSON）
+
+来自一次系统性代码审查（用 Explore agent 分头审核心与桥），真实问题清单：
+
+**高危**
+1. `/api/chat` 处理全程持 `LOCK`，而 `call_gemini` 网络调用在锁内——极端情况单请求锁住 12 分钟，阻塞 `/api/state` 和后台主动发言。修复：锁内只做参数解析/记忆读写，call_gemini 前做快照、退出锁调用、再进锁写回。
+2. `run_command` 黑名单只拦 `../` 没拦 `..\`，Windows 上 `type ..\.env` 能读到密钥。修复：补 `..\` + 正则挡引号/chr 拼接。
+
+**中危**
+3. `image_search` 的 URL 只查 `startswith("http")`，没过模块已有的 `_safe_url`，与「所有 URL 做 SSRF 过滤」的声明矛盾。修复：三个图源都过 `_safe_url`，桥发送前再兜底一次。
+4. 「承诺发图但不发」：prompt 注入「系统会自动发图」无条件，实际发送却被 `and not query_mode` 挡掉。修复：发送条件与承诺同条件（查询模式也发图）。
+5. 发送失败仍更新 `_group_last_reply` 等状态。修复：`if group and ok:` 才更新。
+6. `handle_surf_share` 检查-发送-状态更新无锁。修复：`_last_share_lock` 包住整个函数。
+7. 预算计数 load-check-save 非原子。修复：`_budget_lock`。
+8. `/采纳` 不更新 `last_proposal_call`，进化间隔失效。修复：与 `/否决` 一样重置。
+9. `build_system_instruction` 读刷内容文件无锁。修复：`load_*_locked()` 包装。
+10. 观察评估 JSON 偶发截断/带尾巴（`。"5}`、`{"a": 1`）直接判沉默。修复：解析失败重试一次 + `parse_json_object` 正则兜底抠字段。
+
+**教训**：正则兜底比「尽力修复 JSON 文本」更可靠——`_repair_json_text` 对尾部垃圾容易误伤（把 `: 7` 当悬挂键删掉），正则直接抠字段反而稳。
+
+---
+
 ## 2026-11-29 · 新字段没加进 `empty_memory()`，被 load_memory 过滤掉
 
 **现象**：`/api/pending` 查不到数据，但直接看 session json 文件字段明明白白在那里。
