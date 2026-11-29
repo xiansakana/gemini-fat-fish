@@ -81,14 +81,22 @@ sudo systemctl enable --now gemini-fish-monitor
 http://127.0.0.1:8771/?token=<MONITOR_TOKEN>
 ```
 
-**公网访问**：GCP 防火墙默认只放行 21/22/443，8771 不通。推荐走 SSH 隧道，不动现有 sslh 代理链路：
+**公网访问**：已在 GCP 建好 `allow-monitor-8771` 防火墙规则（`private-proxy-net` 网络，入站 TCP 8771，来源 `0.0.0.0/0`，靠 token 认证防未授权访问）。直接打开：
+
+```
+http://<服务器IP>:8771/?token=<MONITOR_TOKEN>
+```
+
+带 `?token=` 打开一次会写入 HttpOnly Cookie，之后直接访问 `http://<服务器IP>:8771/` 即可。
+
+若要收窄访问范围，把该规则的来源 IPv4 范围从 `0.0.0.0/0` 改成你的 IP/32。不想公网暴露的话也可以删掉这条规则，改走 SSH 隧道：
 
 ```bash
 ssh -L 8771:127.0.0.1:8771 gcp
 # 本地浏览器打开 http://127.0.0.1:8771/?token=<MONITOR_TOKEN>
 ```
 
-想直接走公网 `http://<IP>:8771/`，就去 GCP 控制台放行 tcp:8771 并限制来源 IP。想复用 443 的话，得在 sslh 的 HTTP 后端（现为 8770）前面加一层按路径分流的 nginx/Caddy，把 `/monitor` 转给 8771——会动到日志页链路，非必要别改。
+想复用 443 的话，得在 sslh 的 HTTP 后端（现为 8770）前面加一层按路径分流的 nginx/Caddy，把 `/monitor` 转给 8771——会动到日志页链路，非必要别改。
 
 服务器直连 Gemini API，不需要代理。网页端只监听 `127.0.0.1:8766`，要从本地访问可以走 SSH 隧道：
 
