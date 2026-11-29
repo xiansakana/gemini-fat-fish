@@ -959,20 +959,30 @@ def export_memory_view(mem: dict) -> bool:
         return False
 
 
-def import_memory_view() -> tuple[list[str], list[str]]:
-    """从 Markdown 的可编辑区读回 facts 与 diary；没写没法读时返回空。"""
+def import_memory_view() -> tuple[list[str] | None, list[str] | None]:
+    """从 Markdown 的可编辑区读回 facts 与 diary。
+
+    返回 None 表示那个区块不存在（不要覆盖）；返回 [] 表示区块在但被清空了（要覆盖）。
+    这样用户在 Markdown 里删光事实也能真正删掉，而不是被当成「没读到」。
+    """
     try:
         text = MEMORY_VIEW_FILE.read_text(encoding="utf-8")
     except OSError:
-        return [], []
+        return None, None
     facts: list[str] = []
     diary: list[str] = []
+    has_facts = False
+    has_diary = False
     section = ""
     for raw in text.splitlines():
         line = raw.strip()
         if line.startswith("## "):
             section = line[3:].strip()
             continue
+        if section.startswith("事实"):
+            has_facts = True
+        elif section.startswith("日记"):
+            has_diary = True
         if not line.startswith("- "):
             continue
         value = line[2:].strip()
@@ -982,7 +992,7 @@ def import_memory_view() -> tuple[list[str], list[str]]:
             facts.append(value)
         elif section.startswith("日记"):
             diary.append(value)
-    return facts, diary
+    return (facts if has_facts else None), (diary if has_diary else None)
 
 
 def load_behavior_rules() -> list[str]:
@@ -2540,12 +2550,16 @@ class Handler(BaseHTTPRequestHandler):
             facts, diary = import_memory_view()
             with LOCK:
                 mem = load_memory()
-                if facts:
+                if facts is not None:
                     mem["facts"] = facts[:200]
-                if diary:
+                if diary is not None:
                     mem.setdefault("evolve", {})["diary"] = diary[:60]
                 save_memory(mem)
-            self._json({"ok": True, "facts": len(facts), "diary": len(diary)})
+            self._json({
+                "ok": True,
+                "facts": len(facts) if facts is not None else None,
+                "diary": len(diary) if diary is not None else None,
+            })
             return
         if path == "/api/pending/confirm":
             delivery_id = str(body.get("id") or "").strip()
