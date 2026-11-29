@@ -32,6 +32,7 @@ MEMORY_FILE = ROOT / "memory.json"
 SESSIONS_DIR = ROOT / "sessions"
 PERSONA_FILE = ROOT / "persona.txt"
 LORE_FILE = ROOT / "lore" / "fragments.md"
+RULES_FILE = ROOT / "lore" / "behavior_rules.md"
 SURF_FILE = ROOT / "surf.json"
 ZHIHU_FILE = ROOT / "zhihu.json"
 WEIBO_FILE = ROOT / "weibo.json"
@@ -922,6 +923,65 @@ def lore_hint() -> str:
     return text
 
 
+def load_behavior_rules() -> list[str]:
+    """读 lore/behavior_rules.md 里以 - 开头的规则，改文件即时生效。"""
+    try:
+        text = RULES_FILE.read_text(encoding="utf-8")
+    except OSError:
+        return []
+    rules: list[str] = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith("- ") and not line.startswith("<!--"):
+            rule = line[2:].strip()
+            if rule:
+                rules.append(rule)
+    return rules
+
+
+TEACH_RE = re.compile(
+    r"^(?:以后|从今以后|接下来|记住|记一下|注意)[，,]?\s*(?:你)?(?:别|不要|不许|不能|要|得|应该)"
+    r"|^(?:你)?(?:能不能|可不可以|以后别|以后不要|不要再|不许再)"
+    r"|^记住[：:]\s*(?:你|你要|别|不要|不许)?\S"
+)
+
+
+def extract_behavior_rule(message: str) -> str:
+    """从「以后别用自己找打发我」这类话里提炼一条行为规则。
+
+    只认明确针对「你」的行为纠正，保守匹配，避免把普通闲聊学成规矩。
+    """
+    text = str(message or "").strip()
+    if not TEACH_RE.search(text):
+        return ""
+    text = re.sub(r"^(?:以后|从今以后|接下来)[，,]?\s*", "", text)
+    text = re.sub(r"^(?:记住|记一下|注意)[，:：]?\s*", "", text)
+    text = re.sub(r"^(?:你)?(?:能不能|可不可以)\s*", "", text)
+    text = text.strip("。！! ~～")
+    if len(text) < 3 or len(text) > 80:
+        return ""
+    return text[:120]
+
+
+def append_behavior_rule(rule: str) -> bool:
+    """追加一条行为规则，去重；失败返回 False。"""
+    rule = str(rule or "").strip().strip("- ").strip()[:120]
+    if not rule:
+        return False
+    try:
+        text = RULES_FILE.read_text(encoding="utf-8") if RULES_FILE.exists() else "# 行为规则\n\n## 规则\n"
+        for line in text.splitlines():
+            if line.strip() == "- " + rule:
+                return False
+        if not text.endswith("\n"):
+            text += "\n"
+        text += "- " + rule + "\n"
+        RULES_FILE.write_text(text, encoding="utf-8")
+        return True
+    except OSError:
+        return False
+
+
 def build_system_instruction(
     mem: dict, channel: str = "web", speaker: str = "",
     profile: str = "", persona_override: str = "", context: str = "",
@@ -1078,6 +1138,12 @@ def build_system_instruction(
     lore = lore_hint()
     if lore:
         blocks.append(lore)
+    rules = load_behavior_rules()
+    if rules:
+        blocks.append(
+            "【主人教过你的规矩，比懒散人设优先，但用你自己的口吻体现，不要念出来】\n"
+            + "\n".join("- " + rule for rule in rules[-12:])
+        )
     return "\n\n".join(blocks)
 
 
@@ -1420,6 +1486,7 @@ def call_gemini(
     mem: dict, message: str, channel: str = "web", speaker: str = "",
     profile: str = "", persona_override: str = "", context: str = "",
     media: list[dict] | None = None, style: str = "", group_id: str = "",
+    learned: str = "",
 ) -> tuple[str, dict, str | None, list[dict]]:
     api_key = CFG["GEMINI_API_KEY"]
     if not api_key:
@@ -1481,6 +1548,11 @@ def call_gemini(
                 "该调工具调工具，该给内容给内容；做完可以补一句吐槽，"
                 "但不能用「不给」「自己找」「懒得」「你行你上」推掉，"
                 "也不能只吐槽不做事。）"
+            )})
+        if learned:
+            parts_.append({"text": (
+                "（主人刚刚在教你一条新规矩，你已经记住了。回一句表示收到了，"
+                "用你自己的口吻，别念规矩、别客服腔。）"
             )})
         contents.append({"role": "user", "parts": parts_})
 
@@ -2236,6 +2308,13 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._send(200, index.read_bytes(), "text/html; charset=utf-8")
             return
+        if path == "/api/rules":
+            self._json({"ok": True, "rules": load_behavior_rules()})
+            return
+        if path == "/api/lore":
+            fragments, rules = load_lore()
+            self._json({"ok": True, "fragments": fragments, "rules": rules})
+            return
         if path == "/api/state":
             with LOCK:
                 mem = load_memory()
@@ -2279,6 +2358,22 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
         body = self._read_json()
+        if path == "/api/rules/add":
+            rule = str(self._read_json().get("rule") or "").strip()
+            added = append_behavior_rule(rule)
+            self._json({"ok": added, "rules": load_behavior_rules()})
+            return
+        if path == "/api/rules/remove":
+            rule = str(self._read_json().get("rule") or "").strip()
+            try:
+                text = RULES_FILE.read_text(encoding="utf-8")
+                lines = [ln for ln in text.splitlines() if ln.strip() != "- " + rule]
+                RULES_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                ok = True
+            except OSError:
+                ok = False
+            self._json({"ok": ok, "rules": load_behavior_rules()})
+            return
         if path == "/api/reload":
             fresh = load_config()
             CFG.clear()
@@ -2441,6 +2536,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"error": "空消息"}, 400)
                 return
 
+            # 教学 / 反馈：把「以后别这样」沉淀成长期行为规则
+            learned_rule = extract_behavior_rule(message)
+            if learned_rule:
+                append_behavior_rule(learned_rule)
+
             local = handle_local_command(mem, message, channel)
             if local is not None:
                 reply, _ = local
@@ -2461,7 +2561,7 @@ class Handler(BaseHTTPRequestHandler):
 
             reply, usage, error, tool_events = call_gemini(
                 mem, message, channel, speaker, profile, persona_override, context, media, style,
-                group_id,
+                group_id, learned_rule,
             )
             query_mode = channel == "group" and search_requested(message)
             reply_to_user = reply
