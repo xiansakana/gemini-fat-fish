@@ -30,6 +30,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from server import CFG, ENV_FILE, ROOT, load_config  # noqa: E402
+import net_tools  # noqa: E402
 
 LOG_DIR = ROOT / "logs"
 DATA_DIR = ROOT / "data"
@@ -233,6 +234,31 @@ STICKER_REQUEST_RE = re.compile(
 def sticker_requested(text: str) -> bool:
     """对方是不是在明确要表情包 / 图片。"""
     return bool(STICKER_REQUEST_RE.search(str(text or "")))
+
+
+CAT_RE = re.compile(r"猫|喵|cat|neko", re.IGNORECASE)
+DOG_RE = re.compile(r"狗|汪|dog|柴犬|哈士奇|柯基|金毛", re.IGNORECASE)
+
+
+def image_kind(text: str) -> str:
+    """判断对方要的是猫图、狗图还是普通表情包。"""
+    if CAT_RE.search(str(text or "")):
+        return "cat"
+    if DOG_RE.search(str(text or "")):
+        return "dog"
+    return "sticker"
+
+
+def net_images(kind: str, count: int = 2) -> list[str]:
+    """从免 key 图库拿图；失败返回空（调用方回退表情差分）。"""
+    try:
+        if kind == "cat":
+            return net_tools.cat_images(count)
+        if kind == "dog":
+            return net_tools.dog_images(count)
+    except Exception:  # noqa: BLE001
+        return []
+    return []
 
 
 def notice_rate() -> float:
@@ -1352,29 +1378,35 @@ def build_segments(parts: list[str], group: bool, reply_id: str | None, user_id)
 
 def send_group_parts(
     group_id: str, parts: list[str], reply_id: str | None = None, user_id=None,
-    stickers: int = 0,
+    stickers: int = 0, image_urls: list[str] | None = None,
 ) -> bool:
     """发送一组消息段；@ 失败时去掉 @ 重发。
 
-    stickers > 0 表示对方明确要表情包：固定发这么多张（不按概率），
-    其余情况仍按 sticker_rate 小概率随机附一张。
+    stickers > 0 表示对方明确要表情包：固定发这么多张（不按概率）；
+    image_urls 是网上找的图（猫图/狗图），优先于表情差分。
     """
     if not parts:
         return False
     messages = build_segments(parts, True, reply_id, user_id)
     if not is_dry():
-        pool = sorted((ROOT / "static" / "expressions").glob("*.png"))
-        count = stickers
-        if not count and sticker_rate() > 0 and random.random() < sticker_rate():
-            count = 1
-        if count and pool:
-            chosen = random.sample(pool, min(count, len(pool)))
-            for path in chosen:
-                encoded = base64.b64encode(path.read_bytes()).decode("ascii")
-                messages[-1].append(
-                    {"type": "image", "data": {"file": f"base64://{encoded}"}}
-                )
-            log_line(f"[表情] {group_id} | 附了 {len(chosen)} 张表情差分")
+        urls = [url for url in (image_urls or []) if str(url).startswith("http")]
+        if urls:
+            for url in urls[:3]:
+                messages[-1].append({"type": "image", "data": {"file": url}})
+            log_line(f"[图片] {group_id} | 附了 {len(urls[:3])} 张网图")
+        else:
+            pool = sorted((ROOT / "static" / "expressions").glob("*.png"))
+            count = stickers
+            if not count and sticker_rate() > 0 and random.random() < sticker_rate():
+                count = 1
+            if count and pool:
+                chosen = random.sample(pool, min(count, len(pool)))
+                for path in chosen:
+                    encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+                    messages[-1].append(
+                        {"type": "image", "data": {"file": f"base64://{encoded}"}}
+                    )
+                log_line(f"[表情] {group_id} | 附了 {len(chosen)} 张表情差分")
     with _reply_lock:
         for index, segments in enumerate(messages):
             if index:
@@ -1748,8 +1780,10 @@ def handle_event(event: dict, simulated: bool = False) -> dict:
                 "（请回答上面那句还没被回应的话，不要只评价这句短消息。）"
             )
     if group and sticker_requested(text) and not silent_ping:
+        kind = image_kind(text)
+        what = {"cat": "猫图", "dog": "狗图"}.get(kind, "表情包")
         prompt += (
-            "\n（对方在跟你要表情包：系统会把你的猫猫表情差分发出去，"
+            f"\n（对方在跟你要{what}：系统会自动把图发出去，"
             "你只管顺势说一句短话配合，可以嘴欠，但别说「不给」「没有」「自己找」这类拒绝的话。）"
         )
     profile_context = build_profile_context(group_id) if group else ""
@@ -1795,11 +1829,14 @@ def handle_event(event: dict, simulated: bool = False) -> dict:
     else:
         parts = split_reply(clean_for_group(reply) if group else reply)
     if group:
-        # 对方明确要表情包时，别光嘴硬，真发几张
-        want_stickers = sticker_requested(text) and not query_mode
+        # 对方明确要图时，别光嘴硬，真发几张：猫/狗走图库，其余发表情差分
+        want_images = sticker_requested(text) and not query_mode
+        kind = image_kind(text) if want_images else "sticker"
+        urls = net_images(kind, 2) if want_images and kind != "sticker" else []
         ok = send_group_parts(
             group_id, parts, reply_id, user_id,
-            stickers=random.randint(2, 3) if want_stickers else 0,
+            stickers=random.randint(2, 3) if want_images and not urls else 0,
+            image_urls=urls,
         )
     else:
         ok = True

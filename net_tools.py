@@ -570,6 +570,26 @@ def zhihu_hot(limit: int = 10) -> list[dict]:
     return items
 
 
+def cat_images(limit: int = 3) -> list[str]:
+    """随机猫图直链（thecatapi，免 key）。"""
+    limit = max(1, min(5, int(limit or 3)))
+    try:
+        data = _json_get(f"https://api.thecatapi.com/v1/images/search?limit={limit}", timeout=12)
+    except Exception:  # noqa: BLE001
+        return []
+    return [str(item.get("url")) for item in data if isinstance(item, dict) and item.get("url")]
+
+
+def dog_images(limit: int = 3) -> list[str]:
+    """随机狗图直链（dog.ceo，免 key）。"""
+    limit = max(1, min(5, int(limit or 3)))
+    try:
+        data = _json_get(f"https://dog.ceo/api/breeds/image/random/{limit}", timeout=12)
+    except Exception:  # noqa: BLE001
+        return []
+    return [str(url) for url in (data.get("message") or []) if str(url).startswith("http")]
+
+
 _WEIBO_STATE: dict = {"at": 0.0, "opener": None}
 
 
