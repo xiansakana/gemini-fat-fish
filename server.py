@@ -2419,10 +2419,13 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"ok": True, "rules": load_behavior_rules()})
             return
         if path == "/api/pending":
+            all_pending: dict[str, dict] = {}
             with LOCK:
-                mem = load_memory()
-            pending = mem.get("pending_delivery") or {}
-            self._json({"ok": True, "pending": pending})
+                for path_file in SESSIONS_DIR.glob("group_*.json"):
+                    mem_tmp = load_memory(path_file.stem)
+                    for key, value in (mem_tmp.get("pending_delivery") or {}).items():
+                        all_pending[key] = value
+            self._json({"ok": True, "pending": all_pending})
             return
         if path == "/api/lore":
             fragments, rules = load_lore()
@@ -2473,12 +2476,19 @@ class Handler(BaseHTTPRequestHandler):
         body = self._read_json()
         if path == "/api/pending/confirm":
             delivery_id = str(body.get("id") or "").strip()
+            # pending 存在产生它的那个群 session 里，遍历找一下
+            found = None
             with LOCK:
-                mem = load_memory()
-                pending = mem.get("pending_delivery") or {}
-                item = pending.pop(delivery_id, None)
-                save_memory(mem, session)
-            self._json({"ok": bool(item), "delivery": item})
+                for path_file in SESSIONS_DIR.glob("group_*.json"):
+                    sid = path_file.stem
+                    mem_tmp = load_memory(sid)
+                    pending = mem_tmp.get("pending_delivery") or {}
+                    if delivery_id in pending:
+                        item = pending.pop(delivery_id)
+                        save_memory(mem_tmp, sid)
+                        found = item
+                        break
+            self._json({"ok": bool(found), "delivery": found})
             return
         if path == "/api/rules/add":
             rule = str(body.get("rule") or "").strip()

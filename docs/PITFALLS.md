@@ -7,6 +7,18 @@
 
 ---
 
+## 2026-11-29 · `/api/pending/confirm` 又踩 session 作用域坑
+
+**现象**：确认交付接口一调用就 `RemoteDisconnected`，err 日志 `UnboundLocalError: cannot access local variable 'session'`。
+
+**根因**：新增的路由放在 `do_POST` 开头（读 body 之后），而 `session = str(body.get("session")...)` 要到后面才赋值。路由里用了 `session`，此时它还没定义。这是**同类问题第三次**（前两次：force_search 定义顺序、query_mode 作用域）。
+
+**修复**：这个接口本来就该操作发出交付的那个群 session，改成遍历 `SESSIONS_DIR.glob("group_*.json")` 找到含该 delivery_id 的 session 再操作，不依赖当前请求的 session 变量。
+
+**教训**：往 `do_POST` 前面加路由时，凡是用到 `session`/`channel`/`mem` 这些「后面才赋值」的变量，必须停下来先确认它们在哪赋值。**建议把这类全局路由统一放到 session/channel 解析之后**。
+
+---
+
 ## 2026-11-29 · do_POST 里重复调用 `_read_json()` 导致接口超时
 
 **现象**：新增的 `/api/rules/remove` 接口一直超时，但 `/api/rules`（GET）和 `/api/chat` 都正常。
