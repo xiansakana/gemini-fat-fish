@@ -8,6 +8,7 @@
                                    ├─ gemini-fish.service      server.py  :8766
                                    ├─ gemini-fish-qq.service   onebot_bridge.py :8767
                                    ├─ gemini-fish-logview.service deploy/logview.py :8770
+                                   ├─ gemini-fish-monitor.service deploy/monitor.py :8771
                                    └─ gemini-fish-update.timer 每 5 分钟拉一次 git
 ```
 
@@ -57,6 +58,38 @@ http://<服务器IP>:8770/?token=<LOGVIEW_TOKEN>
 
 带 `?token=` 打开一次会写入 HttpOnly Cookie，之后直接访问 `http://<服务器IP>:8770/` 即可。页面不提供任何写操作，也不读 `.env`、会话和记忆文件；换 token 后旧链接立即失效。
 
+## 服务器资源监控页
+
+`deploy/monitor.py` 是独立的整机监控页（**另一个端口、另一个服务**，不是日志页里的标签），带 token，页面每 3 秒自动拉取一次指标。内容：
+
+- CPU 使用率与 1/5/15 分钟负载、内存/Swap、各挂载点磁盘占用、各网卡收发速率（按相邻两次刷新算）
+- 关键 systemd 单元状态（核心 / 桥 / 日志页 / 监控页 / 更新 timer / ssh / cron / docker / sslh / sing-box）与全部运行中的服务
+- Docker 运行中容器
+- 进程 Top：按瞬时 CPU 和按内存各 8 个（两次 `/proc` 采样算 CPU%，首次采样显示 0）
+
+纯标准库，直接读 `/proc` + `systemctl` + `docker ps`，不装 psutil。只读，没有任何写接口。
+
+```bash
+sudo cp deploy/gemini-fish-monitor.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now gemini-fish-monitor
+```
+
+`.env` 里设了 `MONITOR_TOKEN`（`openssl rand -hex 12`）就用它，留空则沿用 `LOGVIEW_TOKEN`。访问：
+
+```
+http://127.0.0.1:8771/?token=<MONITOR_TOKEN>
+```
+
+**公网访问**：GCP 防火墙默认只放行 21/22/443，8771 不通。推荐走 SSH 隧道，不动现有 sslh 代理链路：
+
+```bash
+ssh -L 8771:127.0.0.1:8771 gcp
+# 本地浏览器打开 http://127.0.0.1:8771/?token=<MONITOR_TOKEN>
+```
+
+想直接走公网 `http://<IP>:8771/`，就去 GCP 控制台放行 tcp:8771 并限制来源 IP。想复用 443 的话，得在 sslh 的 HTTP 后端（现为 8770）前面加一层按路径分流的 nginx/Caddy，把 `/monitor` 转给 8771——会动到日志页链路，非必要别改。
+
 服务器直连 Gemini API，不需要代理。网页端只监听 `127.0.0.1:8766`，要从本地访问可以走 SSH 隧道：
 
 ```bash
@@ -93,7 +126,7 @@ sudo systemctl enable --now gemini-fish.service gemini-fish-qq.service
 
 1. `git fetch origin main`
 2. 本地 HEAD 与 origin/main 不同才 `git pull --ff-only`
-3. 有更新就 `systemctl restart gemini-fish gemini-fish-qq`
+3. 有更新就 `systemctl restart gemini-fish gemini-fish-qq gemini-fish-monitor`
 
 安装：
 
@@ -117,8 +150,9 @@ journalctl -u gemini-fish-update.service -n 20 --no-pager
 ## 常用命令
 
 ```bash
-sudo systemctl status gemini-fish gemini-fish-qq
-sudo systemctl restart gemini-fish gemini-fish-qq
+sudo systemctl status gemini-fish gemini-fish-qq gemini-fish-monitor
+sudo systemctl restart gemini-fish gemini-fish-qq gemini-fish-monitor
+curl -s http://127.0.0.1:8771/healthz
 tail -f /srv/apps/gemini-fat-fish/logs/server.log
 tail -f /srv/apps/gemini-fat-fish/logs/bridge.log
 curl -s http://127.0.0.1:8766/api/state | head -c 300

@@ -15,5 +15,5 @@ if [ "$LOCAL" = "$REMOTE" ]; then
 fi
 
 git pull --ff-only --quiet origin main
-sudo -n systemctl restart gemini-fish.service gemini-fish-qq.service
+sudo -n systemctl restart gemini-fish.service gemini-fish-qq.service gemini-fish-monitor.service
 echo "$(date -Is) updated ${LOCAL:0:8} -> ${REMOTE:0:8}"
