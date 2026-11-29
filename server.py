@@ -2359,12 +2359,12 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         body = self._read_json()
         if path == "/api/rules/add":
-            rule = str(self._read_json().get("rule") or "").strip()
+            rule = str(body.get("rule") or "").strip()
             added = append_behavior_rule(rule)
             self._json({"ok": added, "rules": load_behavior_rules()})
             return
         if path == "/api/rules/remove":
-            rule = str(self._read_json().get("rule") or "").strip()
+            rule = str(body.get("rule") or "").strip()
             try:
                 text = RULES_FILE.read_text(encoding="utf-8")
                 lines = [ln for ln in text.splitlines() if ln.strip() != "- " + rule]
