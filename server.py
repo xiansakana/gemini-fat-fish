@@ -188,6 +188,8 @@ DEFAULTS = {
     "EVOLVE_MODE": "auto",
     "EVOLVE_OUTPUT_TOKENS": "320",
     "PROACTIVE_MINUTES": "45",
+    # 仪式感：早安/晚安/周末回顾，她可以选择沉默
+    "RITUALS_ENABLED": "1",
     # 被 @ / 叫名字 / 被回复时的最短间隔，比普通插话短得多
     "QQ_DIRECT_COOLDOWN": "5",
     # 群内 /quiet /chatty /normal 与 /人设 的管理员 QQ
@@ -2164,6 +2166,85 @@ def should_proactive(mem: dict, interval: int, now: float | None = None) -> bool
     return now - max(last_chat, last_pro) >= interval
 
 
+RITUALS = [
+    {"key": "morning", "hour": 8, "prompt": "天亮了，昨晚到现在你脑子里飘着点什么？随口说一句，别正式问候。"},
+    {"key": "night", "hour": 23, "prompt": "夜深了，今天有没有哪件小事还在你脑子里打转？随便嘀咕一句。"},
+    {"key": "weekly", "weekday": 6, "hour": 21, "prompt": "一周又快过去了，想起这周主人提过的某件事，随口说一句。"},
+]
+
+
+def _ritual_due(key: str, hour: int, weekday: int | None, now: time.struct_time, mem: dict) -> bool:
+    """这个仪式今天到点、且今天还没做过，才算触发。"""
+    if now.tm_hour != hour:
+        return False
+    if weekday is not None and now.tm_wday != weekday:
+        return False
+    today = time.strftime("%Y-%m-%d", now)
+    done = (mem.get("rituals") or {}).get(key)
+    return done != today
+
+
+def generate_ritual(mem: dict, ritual: dict) -> tuple[str | None, dict, str | None]:
+    """仪式触发时让她说一句；她可以返回空表示「没什么好说的」。"""
+    system = build_system_instruction(mem) + "\n\n" + "\n".join([
+        "这是一个安静的时刻，你想说点什么就说，不想说就什么都不输出。",
+        "输出空字符串代表你选择沉默——这是完全正常、被允许的。",
+        "如果要说，最多一两句、口语、短；不要问候语、不要分点、不要解释。",
+    ])
+    payload = {
+        "system_instruction": {"parts": [{"text": system}]},
+        "contents": [{"role": "user", "parts": [{"text": ritual["prompt"]}]}],
+        "generationConfig": {"maxOutputTokens": 100},
+    }
+    data, error = gemini_post(payload, timeout=30)
+    if data is None:
+        return None, {}, error
+    text = "".join(
+        part.get("text", "")
+        for candidate in data.get("candidates", [])
+        for part in ((candidate.get("content") or {}).get("parts") or [])
+        if part.get("text")
+    ).strip()[:400]
+    # 模型有时会说「没什么好说的」之类，当成沉默
+    if text in ("", "。", "…"):
+        return None, {}, None
+    if any(word in text for word in ("没什么好说", "不想说", "算了不说了")):
+        return None, {}, None
+    return text, {}, None
+
+
+def ritual_loop() -> None:
+    """定时检查仪式；她可以选择沉默（返回空就不发）。默认沉默优先。"""
+    if str(CFG.get("RITUALS_ENABLED", "1")).lower() in ("0", "false", "no", "off"):
+        return
+    while True:
+        time.sleep(60)
+        now = time.localtime()
+        with LOCK:
+            mem = load_memory()
+        for ritual in RITUALS:
+            if not _ritual_due(ritual["key"], ritual["hour"], ritual.get("weekday"), now, mem):
+                continue
+            text, _usage, error = generate_ritual(mem, ritual)
+            if text:
+                with LOCK:
+                    mem = load_memory()
+                    now2 = time.time()
+                    mem.setdefault("inbox", []).append(
+                        {"id": int(now2), "text": text, "ts": now2, "shown": False, "ritual": ritual["key"]}
+                    )
+                    mem["inbox"] = mem["inbox"][-20:]
+                    mem.setdefault("rituals", {})[ritual["key"]] = time.strftime("%Y-%m-%d", now)
+                    mem["last_proactive_ts"] = now2
+                    save_memory(mem)
+            else:
+                # 沉默也标记今天已处理，避免每小时重试
+                with LOCK:
+                    mem = load_memory()
+                    mem.setdefault("rituals", {})[ritual["key"]] = time.strftime("%Y-%m-%d", now)
+                    save_memory(mem)
+
+
 def proactive_loop() -> None:
     """后台定时生成主动消息；生成时不持锁，避免卡住聊天请求。"""
     interval = max(1, int(CFG["PROACTIVE_MINUTES"])) * 60
@@ -2635,6 +2716,7 @@ def main() -> None:
         flush=True,
     )
     threading.Thread(target=proactive_loop, daemon=True).start()
+    threading.Thread(target=ritual_loop, daemon=True).start()
     if _surf_enabled():
         threading.Thread(target=surf_loop, daemon=True).start()
     if _zhihu_enabled():
