@@ -74,6 +74,7 @@ SKIP_FS = {
     "tmpfs", "devtmpfs", "proc", "sysfs", "cgroup", "cgroup2", "devpts",
     "securityfs", "pstore", "bpf", "tracefs", "debugfs", "hugetlbfs",
     "mqueue", "fusectl", "configfs", "binfmt_misc", "overlay", "squashfs",
+    "autofs", "ramfs", "efivarfs",
 }
 
 
@@ -168,7 +169,12 @@ def disk_info() -> list[dict]:
             if len(fields) < 3:
                 continue
             dev, mount, fstype = fields[0], fields[1], fields[2]
-            if fstype in SKIP_FS or dev in seen or not os.path.isdir(mount):
+            if fstype in SKIP_FS or dev in seen:
+                continue
+            # 伪文件系统挂点（/proc、/sys、/run/credentials、/dev）没有磁盘占用意义
+            if mount.startswith(("/proc/", "/sys/", "/run/credentials/", "/dev/")):
+                continue
+            if not os.path.isdir(mount):
                 continue
             try:
                 usage = shutil.disk_usage(mount)
