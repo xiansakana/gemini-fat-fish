@@ -861,6 +861,23 @@ def search_requested(message: str) -> bool:
     return bool(text) and bool(SEARCH_INTENT_RE.search(text))
 
 
+TASK_REQUEST_RE = re.compile(
+    r"(?:帮我|给我|替我|帮忙|麻烦)[^，。！？]{0,10}?"
+    r"(?:查|找|搜|扒|发|写|翻译|算|总结|解释|列|做|生成|改|润色|整理|推荐|对比|分析|读)"
+    r"|^(?:查|找|搜|扒|翻译|解释|总结|写|算|列|整理)(?:一?下|一?个|个)?"
+    r"|(?:来|发|整|扒|找|搜)(?:几|一)?(?:张|个|点)"
+)
+
+
+def task_requested(message: str) -> bool:
+    """对方是不是在明确让你做事（不只是闲聊）。
+
+    这类消息要先完成再吐槽，不能拿「懒得」「自己找」推回去。
+    """
+    text = str(message or "").strip()
+    return bool(text) and bool(TASK_REQUEST_RE.search(text))
+
+
 def build_system_instruction(
     mem: dict, channel: str = "web", speaker: str = "",
     profile: str = "", persona_override: str = "", context: str = "",
@@ -1365,6 +1382,8 @@ def call_gemini(
     force_search = group and search_requested(message)
     # 查询模式：明确要查资料时，当成信息助手而不是闲聊，给足 token 说完整
     query_mode = force_search
+    # 任务模式：明确让你做事（找图/翻译/写东西/算数…）时，先做完再吐槽
+    task_mode = group and task_requested(message) and not query_mode
     model = str(CFG.get("QQ_GROUP_MODEL") or "").strip() if group else ""
     if query_mode:
         max_tokens = int(CFG.get("QQ_QUERY_MAX_TOKENS") or 2048)
@@ -1408,6 +1427,13 @@ def call_gemini(
                 "不要压缩成三两句闲聊，不要说“懒得查”“自己看”“不告诉你”，"
                 "不要只报一两个数字就打发人，不要每行只写一个数字。"
                 "信息给全之后，可以在最后加一句她自己的吐槽收尾。）"
+            )})
+        elif task_mode:
+            parts_.append({"text": (
+                "（这是一条明确的请求，不是闲聊：先把对方要的事做完再说话。"
+                "该调工具调工具，该给内容给内容；做完可以补一句吐槽，"
+                "但不能用「不给」「自己找」「懒得」「你行你上」推掉，"
+                "也不能只吐槽不做事。）"
             )})
         contents.append({"role": "user", "parts": parts_})
 
