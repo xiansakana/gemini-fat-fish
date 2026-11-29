@@ -1212,8 +1212,15 @@ def cooling(group_id: str, now: float) -> bool:
 
 
 def clean_for_group(text: str) -> str:
-    """群聊里去掉括号旁白，并丢掉去掉后为空的段落。"""
+    """群聊里去掉括号旁白和伪造的图片占位符，并丢掉去掉后为空的段落。"""
     text = re.sub(r"[（(][^）)]{0,40}[）)]", "", text or "")
+    # 模型有时会模仿群聊里的图片占位符自己编个文件名，这种不能当文本发出去
+    text = re.sub(
+        r"\[[^\[\]]{1,24}\.(?:jpe?g|png|gif|webp|bmp)\]",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    )
     lines = [re.sub(r"[ \t]+", " ", line).strip() for line in text.splitlines()]
     return "\n".join(line for line in lines if line)
 
