@@ -7,6 +7,26 @@
 
 ---
 
+## 2026-11-29 · git pull 失败：`.git/objects` 里有 root 属主的对象
+
+**现象**：服务器上 `sudo -u proxyadmin git pull` 报 `fatal: failed to write object` / `fatal: unpack-objects failed`，拉不到新代码；磁盘还有 15G 可用、inode 也只用了 10%。
+
+**根因**：**曾经用 root 身份在仓库里跑过 git 命令**，留下了一批 `root:root` 的 `.git/objects/...` 文件。之后统一用 `sudo -u proxyadmin git pull` 时，git 需要覆盖/写入这些对象，proxyadmin 没有权限，于是 unpack 失败。
+
+**修复**：
+
+```bash
+sudo chown -R proxyadmin:proxyadmin /srv/apps/gemini-fat-fish/.git
+sudo -u proxyadmin git pull --ff-only
+```
+
+**教训**：
+1. 服务器上操作仓库**一律带 `sudo -u proxyadmin`**，不要图省事直接 `git ...`（这次就是混用留下的）。
+2. `git pull` 报 write object / unpack 失败，先怀疑属主和权限，不要只看磁盘空间。
+3. 排查命令：`find .git/objects -not -user proxyadmin -printf "%u %g %p\n" | head`。
+
+---
+
 ## 2026-11-28 · 新增函数用了 `glob` 但没导入，运行时 NameError
 
 **现象**：按群话题刷 B 站功能上线后，调用 `recent_group_topics()` 直接报 `NameError: name 'glob' is not defined`。
