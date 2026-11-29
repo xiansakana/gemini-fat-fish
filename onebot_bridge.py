@@ -261,6 +261,29 @@ def net_images(kind: str, count: int = 2) -> list[str]:
     return []
 
 
+def image_query(text: str) -> str:
+    """从「去网上扒一个达里奥表情包」里抠出搜索词「达里奥」。"""
+    t = str(text or "")
+    t = re.sub(r"^(?:去|帮我|给我|麻烦|你)+", " ", t)
+    t = re.sub(r"(?:去网上|网上|帮我|给我|麻烦)", " ", t)
+    t = re.sub(r"(?:来|发|整|扒|找|搜|搞|弄|要)(?:几|一)?(?:点|些)?(?:张|个)?", " ", t)
+    t = re.sub(r"(?:表情包|表情|图片|照片|图)", " ", t)
+    t = re.sub(r"(?:看看|看一下|瞧瞧|给我|吧|呗|啊|呀|呢|的)\s*$", " ", t)
+    t = re.sub(r"[，。！？、；：\"“”（）()【】\s]+", " ", t)
+    return " ".join(t.split())[:24]
+
+
+def search_net_images(text: str, count: int = 2) -> list[str]:
+    """按对方说的关键词去 360 图片搜；搜不到返回空。"""
+    keyword = image_query(text)
+    if len(keyword) < 2:
+        return []
+    try:
+        return [item["url"] for item in net_tools.image_search(keyword, count)]
+    except Exception:  # noqa: BLE001
+        return []
+
+
 def notice_rate() -> float:
     return _float_cfg("QQ_NOTICE_RATE", 0.5, 0.0, 1.0)
 
@@ -1787,11 +1810,10 @@ def handle_event(event: dict, simulated: bool = False) -> dict:
                 "（请回答上面那句还没被回应的话，不要只评价这句短消息。）"
             )
     if group and sticker_requested(text) and not silent_ping:
-        kind = image_kind(text)
-        what = {"cat": "猫图", "dog": "狗图"}.get(kind, "表情包")
         prompt += (
-            f"\n（对方在跟你要{what}：系统会自动把图发出去，"
-            "你只管顺势说一句短话配合，可以嘴欠，但别说「不给」「没有」「自己找」这类拒绝的话。）"
+            "\n（对方在跟你要图：系统会自动去网上找图并发出去，"
+            "你只管顺势说一句短话配合，可以嘴欠，"
+            "但别说「不给」「没有」「自己找」「懒得扒」这类拒绝的话。）"
         )
     profile_context = build_profile_context(group_id) if group else ""
     if group:
@@ -1836,10 +1858,15 @@ def handle_event(event: dict, simulated: bool = False) -> dict:
     else:
         parts = split_reply(clean_for_group(reply) if group else reply)
     if group:
-        # 对方明确要图时，别光嘴硬，真发几张：猫/狗走图库，其余发表情差分
+        # 对方明确要图时，别光嘴硬，真发几张：猫/狗走专用图库，其余按关键词搜，最后回退表情差分
         want_images = sticker_requested(text) and not query_mode
-        kind = image_kind(text) if want_images else "sticker"
-        urls = net_images(kind, 2) if want_images and kind != "sticker" else []
+        urls: list[str] = []
+        if want_images:
+            kind = image_kind(text)
+            if kind in ("cat", "dog"):
+                urls = net_images(kind, 2)
+            else:
+                urls = search_net_images(text, 2)
         ok = send_group_parts(
             group_id, parts, reply_id, user_id,
             stickers=random.randint(2, 3) if want_images and not urls else 0,

@@ -570,6 +570,46 @@ def zhihu_hot(limit: int = 10) -> list[dict]:
     return items
 
 
+IMAGE_BLOCK_WORDS = (
+    "色情", "裸", "幼齿", "约炮", "成人", "情色", "走光", "偷拍",
+)
+
+
+def image_search(keyword: str, limit: int = 3) -> list[dict]:
+    """360 图片搜索，返回 [{url, title}]。
+
+    Bing/百度的图片接口在海外服务器都拿不到（JS 渲染或反爬），
+    360 的 j 接口仍然返回 JSON；thumb 走它自己的 CDN，没有防盗链。
+    """
+    keyword = str(keyword or "").strip()[:40]
+    if not keyword:
+        return []
+    url = "https://image.so.com/j?" + urllib.parse.urlencode(
+        {"q": keyword, "src": "srp", "sn": 0, "pn": max(8, int(limit or 3) * 4)}
+    )
+    request = urllib.request.Request(
+        url, headers={"User-Agent": UA, "Referer": "https://image.so.com/"}
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=12) as response:
+            data = json.loads(response.read().decode("utf-8", "replace"))
+    except Exception:  # noqa: BLE001
+        return []
+    items: list[dict] = []
+    for raw in data.get("list") or []:
+        thumb = str(raw.get("thumb") or raw.get("thumb_bak") or "").strip()
+        title = strip_html(str(raw.get("title") or ""))[:40]
+        if not thumb.startswith("http"):
+            continue
+        # 标题带明显不合适内容的直接跳过，群里发图要稳
+        if any(word in title for word in IMAGE_BLOCK_WORDS):
+            continue
+        items.append({"url": thumb, "title": title})
+        if len(items) >= max(1, min(5, int(limit or 3))):
+            break
+    return items
+
+
 def cat_images(limit: int = 3) -> list[str]:
     """随机猫图直链（thecatapi，免 key）。"""
     limit = max(1, min(5, int(limit or 3)))
