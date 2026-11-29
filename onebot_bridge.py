@@ -223,6 +223,18 @@ def surf_share_rate() -> float:
     return _float_cfg("QQ_SURF_SHARE_RATE", 0.4, 0.0, 1.0)
 
 
+STICKER_REQUEST_RE = re.compile(
+    r"(?:发|来|给|整|掏|晒|看)+.{0,3}(?:表情包?|表情|图片?|几张|点图|张图)"
+    r"|(?:表情包|表情).{0,2}(?:呢|看看|来点|发点)"
+    r"|来几张|发几张|整几张"
+)
+
+
+def sticker_requested(text: str) -> bool:
+    """对方是不是在明确要表情包 / 图片。"""
+    return bool(STICKER_REQUEST_RE.search(str(text or "")))
+
+
 def notice_rate() -> float:
     return _float_cfg("QQ_NOTICE_RATE", 0.5, 0.0, 1.0)
 
@@ -1338,19 +1350,31 @@ def build_segments(parts: list[str], group: bool, reply_id: str | None, user_id)
     return messages
 
 
-def send_group_parts(group_id: str, parts: list[str], reply_id: str | None = None, user_id=None) -> bool:
-    """发送一组消息段；@ 失败时去掉 @ 重发。"""
+def send_group_parts(
+    group_id: str, parts: list[str], reply_id: str | None = None, user_id=None,
+    stickers: int = 0,
+) -> bool:
+    """发送一组消息段；@ 失败时去掉 @ 重发。
+
+    stickers > 0 表示对方明确要表情包：固定发这么多张（不按概率），
+    其余情况仍按 sticker_rate 小概率随机附一张。
+    """
     if not parts:
         return False
     messages = build_segments(parts, True, reply_id, user_id)
-    if not is_dry() and sticker_rate() > 0 and random.random() < sticker_rate():
-        stickers = sorted((ROOT / "static" / "expressions").glob("*.png"))
-        if stickers:
-            encoded = base64.b64encode(random.choice(stickers).read_bytes()).decode("ascii")
-            messages[-1].append(
-                {"type": "image", "data": {"file": f"base64://{encoded}"}}
-            )
-            log_line(f"[表情] {group_id} | 随消息附了一张表情差分")
+    if not is_dry():
+        pool = sorted((ROOT / "static" / "expressions").glob("*.png"))
+        count = stickers
+        if not count and sticker_rate() > 0 and random.random() < sticker_rate():
+            count = 1
+        if count and pool:
+            chosen = random.sample(pool, min(count, len(pool)))
+            for path in chosen:
+                encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+                messages[-1].append(
+                    {"type": "image", "data": {"file": f"base64://{encoded}"}}
+                )
+            log_line(f"[表情] {group_id} | 附了 {len(chosen)} 张表情差分")
     with _reply_lock:
         for index, segments in enumerate(messages):
             if index:
@@ -1723,6 +1747,11 @@ def handle_event(event: dict, simulated: bool = False) -> dict:
                 f"{speaker}（接着上面的话）：{text}\n"
                 "（请回答上面那句还没被回应的话，不要只评价这句短消息。）"
             )
+    if group and sticker_requested(text) and not silent_ping:
+        prompt += (
+            "\n（对方在跟你要表情包：系统会把你的猫猫表情差分发出去，"
+            "你只管顺势说一句短话配合，可以嘴欠，但别说「不给」「没有」「自己找」这类拒绝的话。）"
+        )
     profile_context = build_profile_context(group_id) if group else ""
     if group:
         intro = intro_context(group_id)
@@ -1766,7 +1795,12 @@ def handle_event(event: dict, simulated: bool = False) -> dict:
     else:
         parts = split_reply(clean_for_group(reply) if group else reply)
     if group:
-        ok = send_group_parts(group_id, parts, reply_id, user_id)
+        # 对方明确要表情包时，别光嘴硬，真发几张
+        want_stickers = sticker_requested(text) and not query_mode
+        ok = send_group_parts(
+            group_id, parts, reply_id, user_id,
+            stickers=random.randint(2, 3) if want_stickers else 0,
+        )
     else:
         ok = True
         with _reply_lock:
