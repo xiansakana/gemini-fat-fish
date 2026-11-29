@@ -397,6 +397,22 @@ def days_together(mem: dict) -> int:
     return max(1, int((time.time() - first) // 86400) + 1)
 
 
+def load_surf_locked() -> dict:
+    """后台刷内容线程在 _surf_lock 里写文件，读的时候也加锁，避免读到写一半的内容。"""
+    with _surf_lock:
+        return load_surf()
+
+
+def load_zhihu_locked() -> dict:
+    with _surf_lock:
+        return load_zhihu()
+
+
+def load_weibo_locked() -> dict:
+    with _surf_lock:
+        return load_weibo()
+
+
 def load_surf() -> dict:
     try:
         data = json.loads(SURF_FILE.read_text(encoding="utf-8"))
@@ -565,6 +581,10 @@ def surf_once(force: bool = False) -> dict:
         entry["group_id"] = topic_info["group_id"]
     with _surf_lock:
         data = load_surf()
+        # 并发兜底：写入前再看一眼额度，已被别的调用占满就放弃这条
+        cap = int(CFG.get("SURF_DAILY_CALLS") or 8)
+        if int(data.get("count", 0) or 0) >= cap:
+            return {"ok": False, "reason": "额度已被并发占用"}
         items_list = [item for item in (data.get("items") or []) if isinstance(item, dict)]
         items_list.append(entry)
         data["items"] = items_list[-30:]
@@ -730,6 +750,9 @@ def zhihu_once(force: bool = False) -> dict:
     }
     with _surf_lock:
         data = load_zhihu()
+        cap = int(CFG.get("ZHIHU_DAILY_CALLS") or 4)
+        if int(data.get("count", 0) or 0) >= cap:
+            return {"ok": False, "reason": "额度已被并发占用"}
         items_list = [item for item in (data.get("items") or []) if isinstance(item, dict)]
         items_list.append(entry)
         data["items"] = items_list[-30:]
@@ -833,6 +856,9 @@ def weibo_once(force: bool = False) -> dict:
     }
     with _surf_lock:
         data = load_weibo()
+        cap = int(CFG.get("WEIBO_DAILY_CALLS") or 4)
+        if int(data.get("count", 0) or 0) >= cap:
+            return {"ok": False, "reason": "额度已被并发占用"}
         items_list = [item for item in (data.get("items") or []) if isinstance(item, dict)]
         items_list.append(entry)
         data["items"] = items_list[-30:]
@@ -1098,7 +1124,7 @@ def build_system_instruction(
     if summaries:
         blocks.append("【最近聊过的事，只是背景】\n" + "\n".join("- " + item for item in summaries))
 
-    surf_items = [item for item in (load_surf().get("items") or []) if isinstance(item, dict)]
+    surf_items = [item for item in (load_surf_locked().get("items") or []) if isinstance(item, dict)]
     if surf_items:
         # 优先挑「因为本群话题而刷到的」，其次才是通用的
         if group_id:
@@ -1128,7 +1154,7 @@ def build_system_instruction(
             )
 
     zhihu_items = [
-        item for item in (load_zhihu().get("items") or []) if isinstance(item, dict)
+        item for item in (load_zhihu_locked().get("items") or []) if isinstance(item, dict)
     ]
     if zhihu_items:
         zhihu_lines = []
@@ -1145,7 +1171,7 @@ def build_system_instruction(
                 + "\n（链接的用法同上：只有对方明确问起或话题正好撞上时才贴。）"
             )
     weibo_items = [
-        item for item in (load_weibo().get("items") or []) if isinstance(item, dict)
+        item for item in (load_weibo_locked().get("items") or []) if isinstance(item, dict)
     ]
     if weibo_items:
         weibo_lines = []
@@ -1261,9 +1287,12 @@ def tool_run_command(args: dict) -> str:
     lowered = command.lower()
     blocked = (
         "rm -rf", "del /s", "format ", "shutdown", "taskkill", "mkfs",
-        ":(){", ".env", "../", "/d/code/", "d:\\", "c:\\", "~/",
+        ":(){", ".env", "../", "..\\", "/d/code/", "d:\\", "c:\\", "~/",
     )
     if any(item in lowered for item in blocked):
+        return "这个命令被房间拦住了。"
+    # 再挡一层：把 ../ ..\ 用引号/变量/chr 拼出来的绕过（不区分大小写）
+    if re.search(r"\.\.\s*[/\\]", command) or re.search(r"(?:chr\s*\(\s*46|\\\\|\x27\.\.\x27)", command, re.IGNORECASE):
         return "这个命令被房间拦住了。"
     try:
         result = subprocess.run(
@@ -1414,8 +1443,11 @@ def fetch_media(item: dict, max_mb: int) -> tuple[bytes, str] | None:
     try:
         path = str(item.get("path") or "")
         url = str(item.get("url") or "")
-        if path and Path(path).exists():
-            data = Path(path).read_bytes()[: limit + 1]
+        if path:
+            # 本地媒体也限制在 fish_home 沙箱内，别让外部 path 读走服务器任意文件
+            candidate = safe_tool_path(path)
+            if candidate.is_file():
+                data = candidate.read_bytes()[: limit + 1]
         elif url.startswith(("http://", "https://")):
             request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
             with urllib.request.urlopen(request, timeout=25) as response:
@@ -1682,7 +1714,11 @@ def call_gemini(
             reply = "".join(texts).strip() or "（她刚刚卡壳了，再说一次？）"
             return reply, usage_total, None, events
 
-        contents.append({"role": "model", "parts": parts})
+        # 只回传非 thought 的 part：把思考 part 原样回传给 Gemini 会违反 API 约束
+        contents.append({
+            "role": "model",
+            "parts": [part for part in parts if not part.get("thought")],
+        })
         function_parts = []
         for call in calls:
             name = str(call.get("name", ""))
@@ -1778,18 +1814,54 @@ def _repair_json_text(text: str) -> str:
         out.append(char)
         index += 1
     value = "".join(out)
-    return re.sub(r",\s*([}\]])", r"\1", value)
+    value = re.sub(r",\s*([}\]])", r"\1", value)
+    # 截断的 JSON（如 {"a": 1, "b": 2）补上缺失的右括号
+    opens = value.count("{") - value.count("}")
+    if opens > 0:
+        # 只去掉「逗号 + 半个键名且冒号后完全没值」的悬挂片段；
+        # 冒号后已有数字/文字的（如 "activation": 7）要保留，否则会丢字段
+        value = re.sub(r',\s*"[^"]*"\s*:\s*$', "", value)
+        value = re.sub(r',\s*$', "", value)
+        # 如果结尾是半个字符串（开了引号没关），补上引号再闭合
+        if value.count('"') % 2 == 1:
+            value += '"'
+        value += "}" * opens
+    return value
 
 
 def parse_json_object(text: str) -> dict:
-    """从可能带代码块或解释文字的回复里抠出第一个 JSON 对象。"""
+    """从可能带代码块或解释文字的回复里抠出第一个 JSON 对象。
+
+    解析失败时再用正则兜底，把关键字段抠出来——评估 JSON 偶发被截断或带尾巴，
+    没必要因为格式抖动就把这次判断整个丢掉。
+    """
     raw = _repair_json_text(text)
-    if "{" not in raw:
-        raise ValueError("回复里没有 JSON 对象")
-    value = json.loads(raw)
-    if not isinstance(value, dict):
-        raise ValueError("JSON 顶层不是对象")
-    return value
+    if "{" in raw:
+        try:
+            value = json.loads(raw)
+            if isinstance(value, dict):
+                return value
+        except (ValueError, TypeError):
+            pass
+    # 兜底：按字段逐个抠
+    result: dict = {}
+    for key in ("addressed", "speak"):
+        match = re.search(r'"' + key + r'"\s*:\s*(true|false)', raw, re.IGNORECASE)
+        if match:
+            result[key] = match.group(1).lower() == "true"
+    match = re.search(r'"activation"\s*:\s*(\d+)', raw)
+    if match:
+        result["activation"] = int(match.group(1))
+    for key in ("reply", "reason"):
+        match = re.search(r'"' + key + r'"\s*:\s*"((?:[^"\\]|\\.)*)"', raw)
+        if match:
+            try:
+                result[key] = json.loads('"' + match.group(1) + '"')
+            except ValueError:
+                result[key] = match.group(1)
+    if result:
+        return result
+    raise ValueError("回复里没有可解析的 JSON")
 
 
 def observe_group(messages: list[dict], probe: str = "", intro: str = "", chatty: bool = False) -> tuple[dict, dict]:
@@ -1865,33 +1937,45 @@ def observe_group(messages: list[dict], probe: str = "", intro: str = "", chatty
         },
     }
     model = str(CFG.get("QQ_OBSERVE_MODEL") or "").strip() or None
-    data, error = gemini_post(payload, timeout=45, model=model)
-    if data is None:
+    usage = dict(empty_usage)
+    result = None
+    last_exc = None
+    # 模型偶尔输出被截断/带尾巴的 JSON（"..."5} / {"a": 1），解析失败就再要一次，
+    # 别让一次格式抖动直接把这次观察判成「沉默」。
+    for attempt in range(2):
+        data, error = gemini_post(payload, timeout=45, model=model)
+        if data is None:
+            last_exc = error
+            break
+        raw_usage = data.get("usageMetadata", {}) or {}
+        for key, metric in (
+            ("prompt_tokens", "promptTokenCount"),
+            ("output_tokens", "candidatesTokenCount"),
+            ("total_tokens", "totalTokenCount"),
+        ):
+            usage[key] += int(raw_usage.get(metric, 0) or 0)
+        candidates = data.get("candidates") or []
+        parts = (candidates[0].get("content", {}).get("parts", []) if candidates else []) or []
+        text = "".join(
+            part["text"] for part in parts
+            if isinstance(part.get("text"), str) and not part.get("thought")
+        ).strip()
+        try:
+            result = parse_json_object(text)
+            break
+        except (ValueError, TypeError) as exc:
+            last_exc = exc
+            print(f"[评估] JSON 解析失败（第 {attempt+1} 次）：{exc} | {text[:200]!r}", flush=True)
+            if attempt == 0:
+                # 第二次用更短的提示，明确只输出五行 JSON
+                payload["contents"] = [{"role": "user", "parts": [{
+                    "text": "只输出一个 JSON 对象，不要任何解释："
+                            '{"addressed":false,"activation":0,"speak":false,"reply":"","reason":""}'
+                }]}]
+    if result is None:
         return (
             {"activation": 0, "addressed": False, "speak": False,
-             "reply": "", "reason": f"评估失败：{error}"},
-            empty_usage,
-        )
-
-    raw_usage = data.get("usageMetadata", {}) or {}
-    usage = {
-        "prompt_tokens": int(raw_usage.get("promptTokenCount", 0) or 0),
-        "output_tokens": int(raw_usage.get("candidatesTokenCount", 0) or 0),
-        "total_tokens": int(raw_usage.get("totalTokenCount", 0) or 0),
-    }
-    candidates = data.get("candidates") or []
-    parts = (candidates[0].get("content", {}).get("parts", []) if candidates else []) or []
-    text = "".join(
-        part["text"] for part in parts
-        if isinstance(part.get("text"), str) and not part.get("thought")
-    ).strip()
-    try:
-        result = parse_json_object(text)
-    except (ValueError, TypeError) as exc:
-        print(f"[评估] JSON 解析失败：{exc} | {text[:300]!r}", flush=True)
-        return (
-            {"activation": 0, "addressed": False, "speak": False,
-             "reply": "", "reason": f"评估格式错误：{exc}"},
+             "reply": "", "reason": f"评估格式错误：{last_exc}"},
             usage,
         )
 
@@ -2311,7 +2395,7 @@ def ritual_loop() -> None:
         return
     while True:
         time.sleep(60)
-        now = time.localtime()
+        now = local_now()  # 用配置时区，和「她眼里的时钟」一致
         with LOCK:
             mem = load_memory()
         for ritual in RITUALS:
@@ -2432,7 +2516,10 @@ def handle_local_command(
         pending = mem.get("pending")
         if not pending:
             return "没有可以采纳的提案。", True
-        return "采纳了：" + apply_proposal(mem, pending) + "。"
+        note = apply_proposal(mem, pending)
+        # 和 /否决 一样重置间隔，否则采纳后下一轮就又冒出新提案
+        mem.setdefault("evolve", {})["last_proposal_call"] = mem["usage"]["calls"]
+        return "采纳了：" + note + "。"
     if text in ("/否决", "否决", "别进化"):
         if not mem.get("pending"):
             return "本来就没有提案。", True
@@ -2778,11 +2865,20 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 return
 
-            reply, usage, error, tool_events = call_gemini(
-                mem, message, channel, speaker, profile, persona_override, context, media, style,
-                group_id, learned_rule,
-            )
-            query_mode = channel == "group" and search_requested(message)
+            # 网络调用放到锁外：先把需要的数据做快照，别让 /api/chat 的长调用
+            # 把全局锁 holds 住、阻塞 /api/state 和后台主动发言线程。
+            chat_mem = json.loads(json.dumps(mem, ensure_ascii=False))
+
+        # === 锁外：真正调用模型（可能要走好几轮工具 + 主备模型，耗时最长）===
+        reply, usage, error, tool_events = call_gemini(
+            chat_mem, message, channel, speaker, profile, persona_override, context, media, style,
+            group_id, learned_rule,
+        )
+        query_mode = channel == "group" and search_requested(message)
+
+        with LOCK:
+            # 重新读一份最新的，避免覆盖这段时间里别的请求对记忆的写入
+            mem = load_memory(session)
             reply_to_user = reply
             reflection_usage = {}
             now = time.time()

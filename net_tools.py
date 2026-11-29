@@ -593,21 +593,26 @@ def image_search(keyword: str, limit: int = 3) -> list[dict]:
     try:
         with urllib.request.urlopen(request, timeout=12) as response:
             data = json.loads(response.read().decode("utf-8", "replace"))
+        if not isinstance(data, dict):
+            return []
+        items: list[dict] = []
+        for raw in data.get("list") or []:
+            if not isinstance(raw, dict):
+                continue
+            thumb = str(raw.get("thumb") or raw.get("thumb_bak") or "").strip()
+            title = strip_html(str(raw.get("title") or ""))[:40]
+            # 搜索词来自群友，结果 URL 会被 QQ 客户端下载：必须过 SSRF 校验
+            if not _safe_url(thumb):
+                continue
+            # 标题带明显不合适内容的直接跳过，群里发图要稳
+            if any(word in title for word in IMAGE_BLOCK_WORDS):
+                continue
+            items.append({"url": thumb, "title": title})
+            if len(items) >= max(1, min(5, int(limit or 3))):
+                break
+        return items
     except Exception:  # noqa: BLE001
         return []
-    items: list[dict] = []
-    for raw in data.get("list") or []:
-        thumb = str(raw.get("thumb") or raw.get("thumb_bak") or "").strip()
-        title = strip_html(str(raw.get("title") or ""))[:40]
-        if not thumb.startswith("http"):
-            continue
-        # 标题带明显不合适内容的直接跳过，群里发图要稳
-        if any(word in title for word in IMAGE_BLOCK_WORDS):
-            continue
-        items.append({"url": thumb, "title": title})
-        if len(items) >= max(1, min(5, int(limit or 3))):
-            break
-    return items
 
 
 def cat_images(limit: int = 3) -> list[str]:
@@ -615,9 +620,14 @@ def cat_images(limit: int = 3) -> list[str]:
     limit = max(1, min(5, int(limit or 3)))
     try:
         data = _json_get(f"https://api.thecatapi.com/v1/images/search?limit={limit}", timeout=12)
+        if not isinstance(data, list):
+            return []
+        return [
+            str(item.get("url")) for item in data
+            if isinstance(item, dict) and item.get("url") and _safe_url(str(item.get("url")))
+        ]
     except Exception:  # noqa: BLE001
         return []
-    return [str(item.get("url")) for item in data if isinstance(item, dict) and item.get("url")]
 
 
 def dog_images(limit: int = 3) -> list[str]:
@@ -625,9 +635,11 @@ def dog_images(limit: int = 3) -> list[str]:
     limit = max(1, min(5, int(limit or 3)))
     try:
         data = _json_get(f"https://dog.ceo/api/breeds/image/random/{limit}", timeout=12)
+        if not isinstance(data, dict):
+            return []
+        return [str(url) for url in (data.get("message") or []) if _safe_url(str(url))]
     except Exception:  # noqa: BLE001
         return []
-    return [str(url) for url in (data.get("message") or []) if str(url).startswith("http")]
 
 
 _WEIBO_STATE: dict = {"at": 0.0, "opener": None}

@@ -58,6 +58,7 @@ _group_slang_counter: dict[str, int] = {}
 _group_last_notice: dict[str, float] = {}
 # 每个群上一次「主动分享 B 站/知乎」的时间，用来让两个来源轮流、别连着发
 _last_share_ts: dict[str, float] = {}
+_last_share_lock = threading.Lock()
 _group_buffer: dict[str, list[dict]] = {}
 _group_cursor: dict[str, int] = {}
 _group_seq: dict[str, int] = {}
@@ -406,36 +407,45 @@ def load_json(path: Path, default):
 def save_json(path: Path, value) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        path.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
+        # 原子写：先写临时文件再 rename，避免进程被杀时留下半截 JSON
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(path)
     except OSError:
         pass
 
 
+_budget_lock = threading.Lock()
+
+
 def budget_ok() -> bool:
-    today = time.strftime("%Y-%m-%d")
-    data = load_json(BUDGET_FILE, {})
-    if data.get("date") != today:
-        data = {"date": today, "count": 0}
-    if int(data.get("count", 0)) >= daily_calls():
-        return False
-    data["count"] = int(data.get("count", 0)) + 1
-    save_json(BUDGET_FILE, data)
-    return True
+    # 读-检查-写必须原子，否则并发群消息会各自通过检查、各自 +1 覆盖写回
+    with _budget_lock:
+        today = time.strftime("%Y-%m-%d")
+        data = load_json(BUDGET_FILE, {})
+        if data.get("date") != today:
+            data = {"date": today, "count": 0}
+        if int(data.get("count", 0)) >= daily_calls():
+            return False
+        data["count"] = int(data.get("count", 0)) + 1
+        save_json(BUDGET_FILE, data)
+        return True
 
 
 def observe_budget_ok(consume: bool = True) -> bool:
     """观察评估单独记账，别把主动发言的额度算进日常对话。"""
     if not consume:
         return True
-    today = time.strftime("%Y-%m-%d")
-    data = load_json(OBSERVE_BUDGET_FILE, {})
-    if data.get("date") != today:
-        data = {"date": today, "count": 0}
-    if int(data.get("count", 0)) >= observe_daily_calls():
-        return False
-    data["count"] = int(data.get("count", 0)) + 1
-    save_json(OBSERVE_BUDGET_FILE, data)
-    return True
+    with _budget_lock:
+        today = time.strftime("%Y-%m-%d")
+        data = load_json(OBSERVE_BUDGET_FILE, {})
+        if data.get("date") != today:
+            data = {"date": today, "count": 0}
+        if int(data.get("count", 0)) >= observe_daily_calls():
+            return False
+        data["count"] = int(data.get("count", 0)) + 1
+        save_json(OBSERVE_BUDGET_FILE, data)
+        return True
 
 
 def record_group_message(
@@ -1419,7 +1429,7 @@ def send_group_parts(
         return False
     messages = build_segments(parts, True, reply_id, user_id)
     if not is_dry():
-        urls = [url for url in (image_urls or []) if str(url).startswith("http")]
+        urls = [url for url in (image_urls or []) if net_tools._safe_url(str(url))]
         if urls:
             for url in urls[:3]:
                 messages[-1].append({"type": "image", "data": {"file": url}})
@@ -1462,53 +1472,52 @@ def handle_surf_share(payload: dict) -> dict:
     保护：群白名单、时段（默认 9-23 点）、发言冷却、群里最近得有人聊、
     分享间隔（保证 B 站/知乎轮流，不连着刷）、概率控制。
     force=True 时跳过概率（知乎高热话题用），其余保护照旧。
+    整个检查-发送-更新过程持锁，避免并发两次都通过间隔检查。
     """
-    group_id = str(payload.get("group_id") or "").strip()
-    url = str(payload.get("url") or "").strip()
-    note = str(payload.get("note") or "").strip()
-    title = str(payload.get("title") or "").strip()
-    source = str(payload.get("source") or "bilibili")[:20]
-    force = bool(payload.get("force"))
-    if not group_id or not url.startswith("http"):
-        return {"ok": False, "reason": "缺少群号或链接"}
-    if group_id not in group_whitelist():
-        return {"ok": False, "reason": "群不在白名单"}
-    if is_dry():
-        log_line(f"[分享{source}][干跑] {group_id} | {title[:40]} | {url}")
-        return {"ok": False, "reason": "干跑模式不发送"}
-    now = time.time()
-    hour = int(time.strftime("%H", time.localtime(now)))
-    start = _int_cfg("QQ_SURF_SHARE_START", 9, 0, 23)
-    end = _int_cfg("QQ_SURF_SHARE_END", 23, 1, 24)
-    if not start <= hour < end:
-        return {"ok": False, "reason": "不在分享时段"}
-    # 分享间隔：两个来源共用，避免 B 站和知乎前后脚各发一条
-    gap = _float_cfg("QQ_SURF_SHARE_GAP", 90, 5, 1440) * 60
-    last_share = float(_last_share_ts.get(group_id, 0.0))
-    if now - last_share < gap:
-        return {"ok": False, "reason": "距上次分享还不满间隔"}
-    last_reply = float(_group_last_reply.get(group_id, 0.0))
-    if now - last_reply < observe_cooldown():
-        return {"ok": False, "reason": "刚说过话，冷却中"}
-    # 群里最近半小时至少有两句，不然突然甩链接很像广告
-    recent = [
-        item for item in _group_buffer.get(group_id, [])
-        if now - float(item.get("ts") or 0) < 1800
-    ]
-    if len(recent) < 2:
-        return {"ok": False, "reason": "群里太安静"}
-    if not force and random.random() > surf_share_rate():
-        return {"ok": False, "reason": "这次不分享"}
-    parts = [note[:200] or f"刚刷到个东西，{title[:40]}", url]
-    ok = send_group_parts(group_id, parts, None, None)
-    if ok:
-        _last_share_ts[group_id] = now
-        save_json(SHARE_STATE_FILE, _last_share_ts)
-        _group_last_reply[group_id] = now
-        _group_last_bot_text[group_id] = note[:200]
-        log_line(f"[分享{source}] {group_id} | {title[:40]} | {url}")
-    return {"ok": ok}
-
+    with _last_share_lock:
+        group_id = str(payload.get("group_id") or "").strip()
+        url = str(payload.get("url") or "").strip()
+        note = str(payload.get("note") or "").strip()
+        title = str(payload.get("title") or "").strip()
+        source = str(payload.get("source") or "bilibili")[:20]
+        force = bool(payload.get("force"))
+        if not group_id or not url.startswith("http"):
+            return {"ok": False, "reason": "缺少群号或链接"}
+        if group_id not in group_whitelist():
+            return {"ok": False, "reason": "群不在白名单"}
+        if is_dry():
+            log_line(f"[分享{source}][干跑] {group_id} | {title[:40]} | {url}")
+            return {"ok": False, "reason": "干跑模式不发送"}
+        now = time.time()
+        hour = int(time.strftime("%H", time.localtime(now)))
+        start_h = _int_cfg("QQ_SURF_SHARE_START", 9, 0, 23)
+        end_h = _int_cfg("QQ_SURF_SHARE_END", 23, 1, 24)
+        if not start_h <= hour < end_h:
+            return {"ok": False, "reason": "不在分享时段"}
+        gap = _float_cfg("QQ_SURF_SHARE_GAP", 90, 5, 1440) * 60
+        last_share = float(_last_share_ts.get(group_id, 0.0))
+        if now - last_share < gap:
+            return {"ok": False, "reason": "距上次分享还不满间隔"}
+        last_reply = float(_group_last_reply.get(group_id, 0.0))
+        if now - last_reply < observe_cooldown():
+            return {"ok": False, "reason": "刚说过话，冷却中"}
+        recent = [
+            item for item in _group_buffer.get(group_id, [])
+            if now - float(item.get("ts") or 0) < 1800
+        ]
+        if len(recent) < 2:
+            return {"ok": False, "reason": "群里太安静"}
+        if not force and random.random() > surf_share_rate():
+            return {"ok": False, "reason": "这次不分享"}
+        parts = [note[:200] or f"刚刷到个东西，{title[:40]}", url]
+        ok = send_group_parts(group_id, parts, None, None)
+        if ok:
+            _last_share_ts[group_id] = now
+            save_json(SHARE_STATE_FILE, _last_share_ts)
+            _group_last_reply[group_id] = now
+            _group_last_bot_text[group_id] = note[:200]
+            log_line(f"[分享{source}] {group_id} | {title[:40]} | {url}")
+        return {"ok": ok}
 
 def ask_event(event_text: str, context: str) -> str:
     payload = json.dumps(
@@ -1809,7 +1818,10 @@ def handle_event(event: dict, simulated: bool = False) -> dict:
                 f"{speaker}（接着上面的话）：{text}\n"
                 "（请回答上面那句还没被回应的话，不要只评价这句短消息。）"
             )
-    if group and sticker_requested(text) and not silent_ping:
+    # 只在真的会发图时才承诺发图——查询模式下不发图，就别让模型说「给你找了」
+    # 注意：query_mode 变量在 ask_core 之后才有，这里不能引用（作用域坑）
+    will_send_images = group and sticker_requested(text) and not silent_ping
+    if will_send_images:
         prompt += (
             "\n（对方在跟你要图：系统会自动去网上找图并发出去，"
             "你只管顺势说一句短话配合，可以嘴欠，"
@@ -1858,8 +1870,9 @@ def handle_event(event: dict, simulated: bool = False) -> dict:
     else:
         parts = split_reply(clean_for_group(reply) if group else reply)
     if group:
-        # 对方明确要图时，别光嘴硬，真发几张：猫/狗走专用图库，其余按关键词搜，最后回退表情差分
-        want_images = sticker_requested(text) and not query_mode
+        # 对方明确要图时就真发（查询模式也发：搜猫图本来就该又答又给图）
+        # 注意和上面的 will_send_images 保持同条件，别让提示词承诺了却不发
+        want_images = sticker_requested(text)
         urls: list[str] = []
         if want_images:
             kind = image_kind(text)
@@ -1890,7 +1903,8 @@ def handle_event(event: dict, simulated: bool = False) -> dict:
                     break
                 remember_bot_message(message_id)
 
-    if group:
+    if group and ok:
+        # 只有真发出去了才记状态：OneBot 挂了其实没说话，不该触发冷却/假上下文
         _group_last_reply[group_id] = time.time()
         _group_last_bot_text[group_id] = "\n".join(parts)
         remember_bot_said(group_id, reply)
