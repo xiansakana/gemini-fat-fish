@@ -7,6 +7,18 @@
 
 ---
 
+## 2026-11-29 · 新字段没加进 `empty_memory()`，被 load_memory 过滤掉
+
+**现象**：`/api/pending` 查不到数据，但直接看 session json 文件字段明明白白在那里。
+
+**根因**：`load_memory()` 以 `base = empty_memory()` 为底，只合并 base 里已有的 key。我新加的 `pending_delivery` / `rituals` 没加进 `empty_memory()`，所以每次读取都被丢掉。
+
+**修复**：在 `empty_memory()` 的默认结构里加上 `"pending_delivery": {}` 和 `"rituals": {}`。
+
+**教训**：往记忆结构里加新字段时，**必须同步改 `empty_memory()`**，否则字段写进文件但读不回来。这类 bug 很隐蔽——写入正常、文件里也有，只有读的时候消失。
+
+---
+
 ## 2026-11-29 · `/api/pending/confirm` 又踩 session 作用域坑
 
 **现象**：确认交付接口一调用就 `RemoteDisconnected`，err 日志 `UnboundLocalError: cannot access local variable 'session'`。
