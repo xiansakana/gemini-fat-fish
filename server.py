@@ -301,6 +301,8 @@ def empty_memory() -> dict:
             "last_proposal_call": 0,
         },
         "pending": None,
+        "pending_delivery": {},
+        "rituals": {},
         "inbox": [],
         "summaries": [],
         "last_chat_ts": 0,
