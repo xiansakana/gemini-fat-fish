@@ -1899,7 +1899,12 @@ def text_to_speech(text: str, voice: str = "Aoede") -> tuple[bytes | None, str |
         with urllib.request.urlopen(request, timeout=45) as response:
             data = json.load(response)
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", "replace")[:160]
+        detail = exc.read().decode("utf-8", "replace")[:300]
+        if exc.code == 429:
+            # 免费层每日额度用尽时 retryDelay 会是几万秒，别让用户以为功能坏了
+            delay = re.search(r'"retryDelay":\s*"([^"]+)"', detail)
+            wait = delay.group(1) if delay else "?"
+            return None, f"TTS 今日免费额度已用尽，约 {wait} 秒后恢复"
         return None, f"TTS HTTP {exc.code}：{detail}"
     except Exception as exc:  # noqa: BLE001
         return None, f"TTS {type(exc).__name__}：{exc}"
