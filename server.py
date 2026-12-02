@@ -194,8 +194,9 @@ DEFAULTS = {
     # 仪式感：早安/晚安/周末回顾，她可以选择沉默
     "RITUALS_ENABLED": "1",
     # 群里发语音：TTS 模型与音色（Aoede 是用户选的）
+    "TTS_BACKEND": "edge",
     "TTS_MODEL": "gemini-3.1-flash-tts-preview",
-    "TTS_VOICE": "Aoede",
+    "TTS_VOICE": "zh-CN-liaoning-XiaobeiNeural",
     "QQ_VOICE_RATE": "0.15",
     # 群里读文件/列目录先给候选、确认后再交付
     "DELIVERY_CONFIRM": "1",
@@ -1868,16 +1869,59 @@ def parse_json_object(text: str) -> dict:
     raise ValueError("回复里没有可解析的 JSON")
 
 
-def text_to_speech(text: str, voice: str = "Aoede") -> tuple[bytes | None, str | None]:
-    """用 Gemini TTS 把文字变成 wav 字节；免费层有限流，失败返回 None。
+def edge_tts_bytes(text: str, voice: str) -> tuple[bytes | None, str | None]:
+    """用独立 venv 里的 edge-tts 生成 mp3；免费无限量，不受 Gemini 配额限制。"""
+    venv_py = ROOT / ".ttsvenv" / "bin" / "python"
+    if not venv_py.exists():
+        venv_py = ROOT / ".ttsvenv" / "Scripts" / "python.exe"
+    if not venv_py.exists():
+        return None, "edge-tts 环境未安装"
+    # 脚本走 stdin，避免文本里的引号/换行造成命令注入
+    script = (
+        "import asyncio,sys,edge_tts\n"
+        "async def main():\n"
+        "    text=sys.stdin.read()\n"
+        "    voice=sys.argv[1]\n"
+        "    c=edge_tts.Communicate(text,voice,rate='+0%',pitch='+0Hz')\n"
+        "    await c.save(sys.argv[2])\n"
+        "asyncio.run(main())\n"
+    )
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        out = Path(tmp_dir) / "voice.mp3"
+        try:
+            done = subprocess.run(
+                [str(venv_py), "-c", script, voice, str(out)],
+                input=text.encode("utf-8"),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=60,
+                cwd=str(ROOT),
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return None, f"edge-tts 启动失败：{type(exc).__name__}"
+        if done.returncode != 0 or not out.exists():
+            detail = (done.stderr or b"").decode("utf-8", "replace")[:150]
+            return None, f"edge-tts 失败：{detail}"
+        data = out.read_bytes()
+        return (data, None) if data else (None, "edge-tts 输出为空")
 
-    3.x TTS 直接返回 wav；2.5 返回裸 PCM，统一转成 wav 再给 OneBot。
+
+def text_to_speech(text: str, voice: str = "") -> tuple[bytes | None, str | None]:
+    """把文字变成音频字节，返回 (音频, 错误)。
+
+    默认用 edge-tts（免费无限量）；TTS_BACKEND=gemini 时走 Gemini TTS。
     """
     text = str(text or "").strip()[:200]
-    if not text or not CFG["GEMINI_API_KEY"]:
-        return None, "缺少文本或 API Key"
+    if not text:
+        return None, "缺少文本"
+    backend = str(CFG.get("TTS_BACKEND") or "edge").lower()
+    voice = str(voice or CFG.get("TTS_VOICE") or "zh-CN-liaoning-XiaobeiNeural")
+    if backend == "edge":
+        return edge_tts_bytes(text, voice)
+    # --- Gemini TTS 备用路径 ---
+    if not CFG["GEMINI_API_KEY"]:
+        return None, "缺少 API Key"
     model = str(CFG.get("TTS_MODEL") or "gemini-3.1-flash-tts-preview")
-    voice = str(voice or CFG.get("TTS_VOICE") or "Aoede")
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     payload = {
         "contents": [{"role": "user", "parts": [{"text": text}]}],
@@ -1901,7 +1945,6 @@ def text_to_speech(text: str, voice: str = "Aoede") -> tuple[bytes | None, str |
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", "replace")[:300]
         if exc.code == 429:
-            # 免费层每日额度用尽时 retryDelay 会是几万秒，别让用户以为功能坏了
             delay = re.search(r'"retryDelay":\s*"([^"]+)"', detail)
             wait = delay.group(1) if delay else "?"
             return None, f"TTS 今日免费额度已用尽，约 {wait} 秒后恢复"
@@ -1930,7 +1973,6 @@ def text_to_speech(text: str, voice: str = "Aoede") -> tuple[bytes | None, str |
         if not ok:
             return None, "PCM 转 wav 失败"
         return dst.read_bytes(), None
-
 
 def observe_group(messages: list[dict], probe: str = "", intro: str = "", chatty: bool = False) -> tuple[dict, dict]:
     """看一段群聊，判断 Gemini 娘该不该自然接一句。
@@ -2712,7 +2754,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json({
                 "ok": True,
                 "audio": base64.b64encode(wav).decode("ascii"),
-                "mime": "audio/wav",
+                "mime": "audio/wav" if str(CFG.get("TTS_BACKEND") or "edge") == "gemini" else "audio/mpeg",
                 "size": len(wav),
             })
             return
