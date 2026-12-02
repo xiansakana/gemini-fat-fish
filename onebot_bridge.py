@@ -220,6 +220,11 @@ def sticker_rate() -> float:
     return _float_cfg("QQ_STICKER_RATE", 0.08, 0.0, 1.0)
 
 
+def voice_rate() -> float:
+    """被 @ 时按概率回一条语音，0=关。"""
+    return _float_cfg("QQ_VOICE_RATE", 0.15, 0.0, 1.0)
+
+
 def surf_share_rate() -> float:
     """刷到本群话题相关的视频后，主动分享到群里的概率。"""
     return _float_cfg("QQ_SURF_SHARE_RATE", 0.4, 0.0, 1.0)
@@ -1365,6 +1370,25 @@ def ask_core(
     return str(data.get("reply") or ""), data.get("error"), bool(data.get("query_mode"))
 
 
+def ask_tts(text: str) -> tuple[str | None, str | None]:
+    """请核心把文字转成 wav，返回 base64；失败返回 (None, 原因)。"""
+    payload = json.dumps({"text": text[:200]}, ensure_ascii=False).encode("utf-8")
+    request = urllib.request.Request(
+        core_url() + "/api/tts",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            data = json.load(response)
+    except Exception as exc:  # noqa: BLE001
+        return None, f"{type(exc).__name__}: {exc}"
+    if not data.get("ok"):
+        return None, str(data.get("error") or "TTS 失败")
+    return str(data.get("audio") or ""), None
+
+
 def onebot_call(action: str, payload: dict) -> dict | None:
     """调 OneBot 接口并返回原始响应，失败返回 None。查询类接口要用它。"""
     api = onebot_api()
@@ -1418,7 +1442,7 @@ def build_segments(parts: list[str], group: bool, reply_id: str | None, user_id)
 
 def send_group_parts(
     group_id: str, parts: list[str], reply_id: str | None = None, user_id=None,
-    stickers: int = 0, image_urls: list[str] | None = None,
+    stickers: int = 0, image_urls: list[str] | None = None, voice: str = "",
 ) -> bool:
     """发送一组消息段；@ 失败时去掉 @ 重发。
 
@@ -1463,6 +1487,21 @@ def send_group_parts(
                 return False
             # 记下自己的消息 id，别人回复她时才能认出来
             remember_bot_message(message_id)
+    # 语音单独一条发：record 段用 base64 wav，NapCat 支持
+    if voice and not is_dry():
+        audio_b64, tts_error = ask_tts(voice)
+        if audio_b64:
+            voice_ok, voice_id = call_onebot("send_group_msg", {
+                "group_id": int(group_id),
+                "message": [{"type": "record", "data": {"file": f"base64://{audio_b64}"}}],
+            })
+            if voice_ok:
+                remember_bot_message(voice_id)
+                log_line(f"[语音] {group_id} | {voice[:30]}")
+            else:
+                log_line(f"[语音] {group_id} | 发送失败")
+        else:
+            log_line(f"[语音] {group_id} | TTS 失败：{tts_error}")
     return True
 
 
@@ -1880,10 +1919,17 @@ def handle_event(event: dict, simulated: bool = False) -> dict:
                 urls = net_images(kind, 2)
             else:
                 urls = search_net_images(text, 2)
+        # 语音：有人明确要求「说一句/发语音」时必发，否则按概率；
+        # 只挑短回复念，长篇文字不转语音，免得刷屏
+        voice_text = ""
+        spoken = re.search(r"(?:说一句|发(?:条|个)?语音|语音回|念一句|说出来)", text)
+        if spoken or (reply and len(reply) <= 50 and random.random() < voice_rate()):
+            voice_text = re.sub(r"\[[^\]]+\]", "", reply or "").strip()[:60]
         ok = send_group_parts(
             group_id, parts, reply_id, user_id,
             stickers=random.randint(2, 3) if want_images and not urls else 0,
             image_urls=urls,
+            voice=voice_text,
         )
     else:
         ok = True

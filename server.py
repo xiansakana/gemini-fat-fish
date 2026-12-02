@@ -193,6 +193,10 @@ DEFAULTS = {
     "PROACTIVE_MINUTES": "45",
     # 仪式感：早安/晚安/周末回顾，她可以选择沉默
     "RITUALS_ENABLED": "1",
+    # 群里发语音：TTS 模型与音色（Aoede 是用户选的）
+    "TTS_MODEL": "gemini-3.1-flash-tts-preview",
+    "TTS_VOICE": "Aoede",
+    "QQ_VOICE_RATE": "0.15",
     # 群里读文件/列目录先给候选、确认后再交付
     "DELIVERY_CONFIRM": "1",
     # 被 @ / 叫名字 / 被回复时的最短间隔，比普通插话短得多
@@ -1864,6 +1868,65 @@ def parse_json_object(text: str) -> dict:
     raise ValueError("回复里没有可解析的 JSON")
 
 
+def text_to_speech(text: str, voice: str = "Aoede") -> tuple[bytes | None, str | None]:
+    """用 Gemini TTS 把文字变成 wav 字节；免费层有限流，失败返回 None。
+
+    3.x TTS 直接返回 wav；2.5 返回裸 PCM，统一转成 wav 再给 OneBot。
+    """
+    text = str(text or "").strip()[:200]
+    if not text or not CFG["GEMINI_API_KEY"]:
+        return None, "缺少文本或 API Key"
+    model = str(CFG.get("TTS_MODEL") or "gemini-3.1-flash-tts-preview")
+    voice = str(voice or CFG.get("TTS_VOICE") or "Aoede")
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    payload = {
+        "contents": [{"role": "user", "parts": [{"text": text}]}],
+        "generationConfig": {
+            "responseModalities": ["AUDIO"],
+            "speechConfig": {
+                "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}}
+            },
+            "maxOutputTokens": 3000,
+        },
+    }
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(payload, ensure_ascii=False).encode(),
+        headers={"Content-Type": "application/json", "x-goog-api-key": CFG["GEMINI_API_KEY"]},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=45) as response:
+            data = json.load(response)
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")[:160]
+        return None, f"TTS HTTP {exc.code}：{detail}"
+    except Exception as exc:  # noqa: BLE001
+        return None, f"TTS {type(exc).__name__}：{exc}"
+    candidates = data.get("candidates") or []
+    parts = ((candidates[0].get("content") or {}).get("parts") or []) if candidates else []
+    audio = next((p.get("inlineData") for p in parts if p.get("inlineData")), None)
+    if not audio:
+        return None, "TTS 没返回音频"
+    raw = base64.b64decode(audio.get("data") or "")
+    mime = str(audio.get("mimeType") or "")
+    if not raw:
+        return None, "TTS 音频为空"
+    if "wav" in mime.lower():
+        return raw, None
+    # 裸 PCM（24kHz 16bit mono）→ wav：用 ffmpeg 转，临时文件带目录
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        src = Path(tmp_dir) / "pcm.raw"
+        dst = Path(tmp_dir) / "out.wav"
+        src.write_bytes(raw)
+        ok = _ffmpeg_run([
+            "-f", "s16le", "-ar", "24000", "-ac", "1", "-i", str(src), str(dst)
+        ], timeout=30)
+        if not ok:
+            return None, "PCM 转 wav 失败"
+        return dst.read_bytes(), None
+
+
 def observe_group(messages: list[dict], probe: str = "", intro: str = "", chatty: bool = False) -> tuple[dict, dict]:
     """看一段群聊，判断 Gemini 娘该不该自然接一句。
 
@@ -2633,6 +2696,21 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
         body = self._read_json()
+        if path == "/api/tts":
+            # 文字转语音：返回 base64 wav，给 QQ 桥发 record 段用
+            text = str(body.get("text") or "").strip()[:200]
+            voice = str(body.get("voice") or "").strip()[:40]
+            wav, error = text_to_speech(text, voice)
+            if wav is None:
+                self._json({"ok": False, "error": error})
+                return
+            self._json({
+                "ok": True,
+                "audio": base64.b64encode(wav).decode("ascii"),
+                "mime": "audio/wav",
+                "size": len(wav),
+            })
+            return
         if path == "/api/memory/import":
             facts, diary = import_memory_view()
             with LOCK:
