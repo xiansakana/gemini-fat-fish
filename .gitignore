@@ -13,3 +13,6 @@ __pycache__/
 surf.json
 zhihu.json
 weibo.json
+
+# edge-tts 虚拟环境
+.ttsvenv/
