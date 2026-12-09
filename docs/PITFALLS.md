@@ -7,6 +7,23 @@
 
 ---
 
+## 2026-12-09 · QQ 账号风控掉线，别只盯服务状态
+
+**现象**：用户反馈「她好久没消息」。三个 systemd 服务全 active、NapCat 容器 running、端口都在监听、无重启——看起来完全正常，但 QQ 日志停在 3 天前。
+
+**根因**：`docker logs napcat` 里有 `[KickedOffLine] 你的账号当前登录已失效，请重新登录`——QQ 账号被风控踢下线。NapCat 之后只做每小时时间同步，收不到任何群消息，服务都在空转。
+
+**诊断关键**：不能只看 `systemctl is-active` 和容器状态——它们只证明进程活着，不证明 QQ 在线。正确检查链：
+1. `docker logs --since ... napcat | grep -v ServerTime` 看有无 KickedOffLine
+2. `curl "http://127.0.0.1:8770/api/napcat?token=$TOKEN"` 看 `online` 字段和 `login_check.loginError`
+3. 群日志最后修改时间
+
+**修复**：后台日志页「NapCat 管理 → 重启并重登」触发后账号自动恢复（快速登录账号 + 密码缓存）。但该按钮原来 `fetch('/api/napcat/restart', {method:'POST'})` 没带 JSON body，服务端返回「需要 application/json」——已修为带 `Content-Type: application/json` 和 `body: '{}'`。同时给面板加了二维码展示（读 `login_check.qrcodeurl`，用 qrcodejs 渲染），风控要求扫码时可直接页面扫。
+
+**教训**：陪伴类 bot 的「没消息」要先区分服务挂了和账号掉线——后者进程全绿，只有平台侧日志和在线状态能看出来。
+
+---
+
 ## 2026-12-02 · 群语音：Gemini TTS 免费额度被批量试音色耗尽
 
 **现象**：接好 Gemini TTS 后实测 `/api/tts` 返回 429，`retryDelay: 62872`（约 17.5 小时）——不是每分钟限流，是**每日额度耗尽**。
