@@ -702,11 +702,19 @@ pre[hidden], .controls[hidden], .cfg[hidden], .cfg-row[hidden] { display: none !
   </div>
   <div id="nc-msg" class="cfg-msg">正在读取 NapCat 状态…</div>
   <div id="nc-body"></div>
+  <div id="nc-qr" class="cfg-row" hidden>
+    <div style="padding:16px;text-align:center">
+      <div style="font-size:13px;color:var(--dim,#7f8798);margin-bottom:10px">手机 QQ 扫码登录（二维码来自 NapCat，有时效）</div>
+      <div id="nc-qr-img" style="display:inline-block;padding:8px;background:#fff;border-radius:8px"></div>
+      <div id="nc-qr-link" style="margin-top:10px;font-size:12px"></div>
+    </div>
+  </div>
   <div class="cfg-foot">
     容器已配置 <code>NAPCAT_QUICK_ACCOUNT</code> + 密码自动登录，重启后无需扫码；掉线时先点「重启并重登」。<br>
     状态来自 OneBot 接口（3000）与 NapCat WebUI（6099），QQ 密码与 WebUI token 不会出现在页面上。
   </div>
 </div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
 <script>
 const state = { src: 'bridge', wrap: true, timer: null, stick: true, at: 0, desc: true };
 try {
@@ -1098,6 +1106,26 @@ async function loadNapcat() {
     }
     const check = n.login_check || {};
     if (check.loginError) ncBody.appendChild(ncRow('登录异常', check.loginError, 'l-err'));
+    const qrBox = document.getElementById('nc-qr');
+    const qrImg = document.getElementById('nc-qr-img');
+    const qrLink = document.getElementById('nc-qr-link');
+    if (check.qrcodeurl) {
+      qrBox.hidden = false;
+      qrImg.replaceChildren();
+      try {
+        new QRCode(qrImg, { text: check.qrcodeurl, width: 200, height: 200,
+          colorDark: '#171a22', colorLight: '#ffffff', correctLevel: QRCode.CorrectLevel.M });
+      } catch (e) {
+        qrImg.textContent = '二维码库加载失败：' + e.message;
+      }
+      qrLink.replaceChildren();
+      const a = document.createElement('a');
+      a.href = check.qrcodeurl; a.target = '_blank'; a.rel = 'noopener';
+      a.textContent = '打不开？点这里用浏览器打开登录链接';
+      qrLink.appendChild(a);
+    } else {
+      qrBox.hidden = true;
+    }
     ncSay((n.web_error ? n.web_error + ' · ' : '') + '状态时间 ' + (n.at || ''), n.online ? 'ok' : 'err');
   } catch (err) {
     ncSay('读取失败：' + err.message, 'err');
@@ -1109,7 +1137,7 @@ document.getElementById('nc-restart').onclick = async () => {
   if (!window.confirm('重启 NapCat 容器？账号会自动重新登录，约 10 秒内恢复。')) return;
   ncSay('正在重启 NapCat…', '');
   try {
-    const resp = await fetch('/api/napcat/restart', { method: 'POST' });
+    const resp = await fetch('/api/napcat/restart', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}' });
     const data = await resp.json();
     if (!data.ok) throw new Error(data.output || '重启失败');
     ncSay('已重启 · ' + (data.output || 'ok') + ' · 等待上线…', 'ok');
