@@ -7,6 +7,23 @@
 
 ---
 
+## 2026-12-12 · 群图片本地存档（撤回不删）
+
+**需求**：群友发图又撤回，用户要能事后翻出来，和聊天记录一样永久保留。
+
+**实现**（onebot_bridge.py）：
+- `archive_images()` 在 `handle_event` 里调用，与 QQ_VISION 开关无关——就算不送模型看也存。
+- 目录 `/srv/data/archive/images/YYYY-MM-DD/group_<群号>/`，元数据 `/srv/data/archive/index.jsonl`（每行 JSON：时间/群/发送者/msg_id/相对路径/大小）。
+- 图片从 OneBot `get_image` 的 url 下载，只收 Content-Type 为 image/* 的，单张上限 `QQ_ARCHIVE_MAX_MB`（默认 10MB）。
+- 全程静默失败，绝不影响正常聊天；开关 `QQ_IMAGE_ARCHIVE`（默认开）。
+- 撤回事件没有任何按 msg_id 删除的逻辑，所以存下的图不会因撤回消失。
+
+**部署注意**：`/srv/data` 是 root 所有，服务账号 proxyadmin 写不进去——必须先 `sudo mkdir -p /srv/data/archive/images && sudo chown -R proxyadmin:proxyadmin /srv/data/archive && sudo chmod 750 /srv/data/archive`。
+
+**教训**：图片存档与模型视觉开关是两回事，别放在 `if vision_enabled()` 里；存档目录要放在空闲数据盘且提前授权，否则静默失败才发现写不进去。
+
+---
+
 ## 2026-12-09 · QQ 账号风控掉线，别只盯服务状态
 
 **现象**：用户反馈「她好久没消息」。三个 systemd 服务全 active、NapCat 容器 running、端口都在监听、无重启——看起来完全正常，但 QQ 日志停在 3 天前。
