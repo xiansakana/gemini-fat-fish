@@ -43,6 +43,11 @@ SLANG_FILE = DATA_DIR / "qq_slang.json"
 INTRO_FILE = DATA_DIR / "qq_group_intro.json"
 BACKFILL_FILE = DATA_DIR / "qq_backfill.json"
 
+# 群图片本地存档：放在空闲的数据盘，撤回也留着（按保留期清理）
+ARCHIVE_ROOT = Path("/srv/data/archive/images") if Path("/srv/data").exists() else DATA_DIR / "archive" / "images"
+ARCHIVE_INDEX = ARCHIVE_ROOT.parent / "index.jsonl"
+_archive_lock = threading.Lock()
+
 CORE_TIMEOUT = 90
 _reply_lock = threading.Lock()
 _observe_lock = threading.Lock()
@@ -371,6 +376,69 @@ def collect_media(attachments: list[dict]) -> list[dict]:
             media.append({"type": "video", "url": url})
             videos += 1
     return media
+
+
+def archive_images(
+    attachments: list[dict], group_id: str, speaker: str, msg_id: str,
+) -> None:
+    """把群里的图片存到本地（撤回不删），只留元数据索引，不对外暴露。
+
+    失败一律静默跳过，绝不影响正常聊天。和聊天记录一样永久保留，不自动清理。
+    """
+    if cfg("QQ_IMAGE_ARCHIVE", "1").lower() in ("0", "false", "no", "off"):
+        return
+    images = [
+        item for item in (attachments or [])
+        if item.get("type") == "image" and (item.get("url") or item.get("file"))
+    ][:3]
+    if not images:
+        return
+    day = time.strftime("%Y-%m-%d")
+    target_dir = ARCHIVE_ROOT / day / f"group_{str(group_id or 'unknown')[:32]}"
+    limit = max(1, min(20, int(cfg("QQ_ARCHIVE_MAX_MB", "10") or 10))) * 1024 * 1024
+    saved: list[dict] = []
+    with _archive_lock:
+        for item in images:
+            url = str(item.get("url") or "")
+            file_id = str(item.get("file") or "")
+            if not url and file_id:
+                result = onebot_call("get_image", {"file": file_id}) or {}
+                url = str(((result.get("data") or {}).get("url")) or "")
+            if not url.startswith(("http://", "https://")):
+                continue
+            try:
+                request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(request, timeout=15) as response:
+                    content_type = str(response.headers.get("Content-Type") or "").lower()
+                    if not content_type.startswith("image/"):
+                        continue
+                    raw = response.read(limit + 1)
+                if len(raw) > limit:
+                    continue
+                suffix = ".png" if "png" in content_type else (
+                    ".gif" if "gif" in content_type else ".jpg"
+                )
+                target_dir.mkdir(parents=True, exist_ok=True)
+                name = f"{int(time.time() * 1000)}_{msg_id[:24]}{suffix}"
+                (target_dir / name).write_bytes(raw)
+                saved.append({
+                    "ts": int(time.time()),
+                    "date": day,
+                    "group": str(group_id or ""),
+                    "speaker": str(speaker or "")[:20],
+                    "msg_id": str(msg_id or "")[:40],
+                    "file": str(target_dir.relative_to(ARCHIVE_ROOT) / name),
+                    "size": len(raw),
+                })
+            except Exception:  # noqa: BLE001
+                continue
+        if saved:
+            try:
+                with ARCHIVE_INDEX.open("a", encoding="utf-8") as handle:
+                    for row in saved:
+                        handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+            except OSError:
+                pass
 
 
 def is_dry() -> bool:
@@ -1876,6 +1944,9 @@ def handle_event(event: dict, simulated: bool = False) -> dict:
         profile_context = (profile_context + "\n" + slang).strip()
     persona = group_persona(group_id) if group else ""
     group_context = build_group_context(group_id) if group else ""
+    # 图片存档与 vision 开关无关：就算不送模型看，也留个本地备份（撤回不删）
+    if attachments:
+        archive_images(attachments, group_id, speaker, str(event.get("message_id") or ""))
     media = collect_media(attachments) if vision_enabled() else []
     if media:
         log_line(f"[媒体] {group_id} | 图 {sum(1 for m in media if m['type'] == 'image')} "
